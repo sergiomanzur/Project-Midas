@@ -327,11 +327,15 @@ Vtx *lightFindVertexBaseForTri(Gfx *gfx, s32 room_index)
         gfx--;
     }
 
-    ret = (Vtx *) gfx->words.w1;
+    u32 w1 = gfx->words.w1;
 
-    if (((s32) ret & 0xFF000000) == 0x0E000000) 
+    if ((w1 & 0xFF000000u) == 0x0E000000u) 
     {
-        ret = (s32)g_BgRoomInfo[room_index].vertices + ((s32) ret & 0xFFFFFF);
+        ret = (Vtx *)((u8 *)g_BgRoomInfo[room_index].vertices + (w1 & 0xFFFFFFu));
+    }
+    else
+    {
+        ret = (Vtx *)(uintptr_t)w1;
     }
 
     return ret;
@@ -442,7 +446,7 @@ void darken_vertex_in_room(Vtx * vertex, s32 room_index)
     if (darkened_light_table_contains_vertex(vertex, room_index) != 0) { return; }
 
     // weird memory stuff going on here
-    vtx_index = ((u32)vertex - (u32)g_BgRoomInfo[room_index].vertices) >> 4;
+    vtx_index = (s32)(((uintptr_t)vertex - (uintptr_t)g_BgRoomInfo[room_index].vertices) >> 4);
 
     darkened_light_table[cur_entry_darkened_light_table].room_index = (u16) room_index;
     darkened_light_table[cur_entry_darkened_light_table].vtx_index = vtx_index;
@@ -476,7 +480,7 @@ s32 darkened_light_table_contains_vertex(Vtx * vertex, s32 room_index)
     s32 i;
 
     // weird memory stuff going on here
-    vtx_index = ((u32)vertex - (u32)g_BgRoomInfo[room_index].vertices) >> 4;
+    vtx_index = (s32)(((uintptr_t)vertex - (uintptr_t)g_BgRoomInfo[room_index].vertices) >> 4);
 
     for (i = 0; i < DARKENED_LIGHT_TABLE_MAX; i++)
     {

@@ -1,3 +1,4 @@
+#include <stdlib.h>
 #include <ultra64.h>
 #include <bondgame.h>
 #include <bondconstants.h>
@@ -430,7 +431,18 @@ extern s32 portMpFriendlyFireOff(void);
 
 s32 modMpBotsConfiguredCount(void)
 {
+    const char *env = getenv("GE_MP_BOTS");
     s32 count = 0;
+
+    if (env != NULL && env[0] != '\0')
+    {
+        count = atoi(env);
+        if (count < 0)
+        {
+            count = 0;
+        }
+        return count > MOD_MP_BOT_MAX ? MOD_MP_BOT_MAX : count;
+    }
 
     if (!portVideoOptionGet("mp_bots", &count) || count < 0)
     {
@@ -442,6 +454,7 @@ s32 modMpBotsConfiguredCount(void)
 
 void modMpBotsApplyPortSettings(void)
 {
+    const char *diff_env = getenv("GE_MP_BOT_DIFF");
     s32 difficulty = MODBOT_DIFFICULTY_NORMAL;
     s32 i;
 
@@ -451,7 +464,15 @@ void modMpBotsApplyPortSettings(void)
         return;
     }
 
-    if (portVideoOptionGet("mp_bot_difficulty", &difficulty))
+    if (diff_env != NULL && diff_env[0] != '\0')
+    {
+        difficulty = atoi(diff_env);
+        if (difficulty < 0 || difficulty >= MODBOT_DIFFICULTY_MAX)
+        {
+            difficulty = MODBOT_DIFFICULTY_NORMAL;
+        }
+    }
+    else if (portVideoOptionGet("mp_bot_difficulty", &difficulty))
     {
         if (difficulty < 0 || difficulty >= MODBOT_DIFFICULTY_MAX)
         {
@@ -5868,7 +5889,7 @@ static void modMpBotsApplyPlayerAnimation(s32 slot)
     if (fa->anim != 0)
         anim = (ModelAnimation *)(fa->anim + (intptr_t)ptr_animation_table);
     else if (firingtable != NULL)
-        anim = (ModelAnimation *)*((s32 *)firingtable);
+        anim = ((struct weapon_firing_animation_table *)firingtable)->anim.anim;
 
     if (anim == NULL)
         return;

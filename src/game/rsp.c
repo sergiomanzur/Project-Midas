@@ -235,7 +235,7 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
     task->t.ucode_boot = (u64*)rspbootTextStart;
     
     // u64 pointers, cast to x32 to avoid (sra _,_,0x3)
-    task->t.ucode_boot_size = ((s32)rspbootTextEnd - (s32)rspbootTextStart);
+    task->t.ucode_boot_size = (u32)((uintptr_t)rspbootTextEnd - (uintptr_t)rspbootTextStart);
 
     if (rspbootTextStart);
     

@@ -10,6 +10,7 @@
 
 extern s32 portCameraView(void);
 extern void sub_GAME_7F09B398(enum GUNHAND hand);
+extern void bondviewUpdatePlayerRoom(struct player *p);
 
 /* distance behind the eye, shift to the right, lift (world units; Bond is about 180 tall) per view */
 static const struct
@@ -50,6 +51,12 @@ s32 thirdPersonActive(void)
         && g_CurrentPlayer->prop->chr != NULL && g_CurrentPlayer->bodyModel != NULL;
 }
 
+/* Reset third-person solo body tracking on stage load / unload. */
+void thirdPersonReset(void)
+{
+    g_tpSpBodyLive = 0;
+}
+
 /* A cutscene is starting: give back the TP body so solo_char_load builds the stock one. */
 void thirdPersonSpPrepareCinematic(void)
 {
@@ -60,7 +67,7 @@ void thirdPersonSpPrepareCinematic(void)
 
     g_tpSpBodyLive = 0;
 
-    if (g_CurrentPlayer->prop->chr != NULL)
+    if (g_CurrentPlayer != NULL && g_CurrentPlayer->prop != NULL && g_CurrentPlayer->prop->chr != NULL)
     {
         chrpropCleanupForThirdPersonToggle(g_CurrentPlayer->prop);
         g_CurrentPlayer->prop->chr = NULL;
@@ -72,7 +79,7 @@ void thirdPersonSpPrepareCinematic(void)
 /* Once per gameplay tick: raise the solo body when the camera option is on, drop it when off. */
 void thirdPersonSpTick(void)
 {
-    if (!tpIsSolo() || g_CameraMode != CAMERAMODE_FP || g_CurrentPlayer->bonddead)
+    if (!tpIsSolo() || g_CameraMode != CAMERAMODE_FP || g_CurrentPlayer == NULL || g_CurrentPlayer->prop == NULL || g_CurrentPlayer->bonddead)
     {
         return;
     }

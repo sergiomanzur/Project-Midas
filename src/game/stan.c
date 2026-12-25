@@ -2629,7 +2629,7 @@ StanCollisionResult sub_GAME_7F0B1DDC(StandTile **startTile, f32 x, f32 z, f32 r
                     {
                         if ((callbackB == NULL || !callbackB(tile, pointI, edgeDist, pointDistA, pointDistB, record)) && (tile->points[pointI].link >> 4))
                         {
-                            linkedTile = ((u32) standTileStart) + (tile->points[pointI].link << 3);
+                            linkedTile = (StandTile *)(((u8 *) standTileStart) + (tile->points[pointI].link << 3));
                             for (i = cat - 1; i >= 0; i--)
                             {
                                 if (linkedTile == tileStack[i])
@@ -3551,12 +3551,12 @@ void sub_GAME_7F0B2F00(StandTilePoint** arg0) {
 
 void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 origBase, u8 *newBase)
 {
-    s32 delta;
+    intptr_t delta;
     void **roomPtr;
     StandTile *tile;
     u8 *tileSizes;
     
-    delta = ((s32) newBase) - origBase;
+    delta = ((intptr_t) newBase) - (intptr_t) origBase;
     /* PC: compiled-in stan files already hold real pointers, so the
      * offset-to-pointer rebase must be zero or every room pointer is doubled. A
      * zero delta also makes stage reloads safe to repeat. */
@@ -3580,8 +3580,8 @@ void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 ori
     assert(*r==0);
     #endif
   
-    standTileStart = (StandTile *)(((s32)file->ptr_firstroom + delta) - 0x80);
-    ptr_firstroom_0 = (s32)file->ptr_firstroom + delta;
+    standTileStart = (StandTile *)(((u8 *)file->ptr_firstroom + delta) - 0x80);
+    ptr_firstroom_0 = (s32)((uintptr_t)((u8 *)file->ptr_firstroom + delta));
     
     newBase = list_of_tilesizes;
     roomPtr = (void **)&file->ptr_firstroom;
@@ -3590,7 +3590,7 @@ void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 ori
      * so the N64 offset-promotion loop is skipped. Running it over real heap
      * pointers could mangle any whose low 16 bits are zero. */
     (void) roomPtr;
-    tile = (StandTile *) ptr_firstroom_0;
+    tile = (StandTile *)((u8 *)file->ptr_firstroom + delta);
     
     if ((*(s32 *) tile) != 0)
     {
@@ -3601,7 +3601,7 @@ void stanDetermineEOF(struct StanPrefixRecord *file /* canonically r */, s32 ori
             // Fake but required for matching.
             if (tile->tail.half);
 
-            tile = (StandTile *)((s32)tile
+            tile = (StandTile *)((u8 *)tile
                 + (tileSizes = newBase)[STAN_PTCOUNT(tile->tail.half)]);
         }
         while (*(s32 *) tile != 0);

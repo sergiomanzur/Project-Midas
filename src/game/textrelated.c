@@ -181,7 +181,7 @@ void load_font_tables(void)
     text_s = 0;
     text_t = 0;
 
-    len = (romptr_t)&_fontbankgothicSegmentEnd - (romptr_t)&_fontbankgothicSegmentStart;
+    len = (romptr_t)((uintptr_t)&_fontbankgothicSegmentEnd - (uintptr_t)&_fontbankgothicSegmentStart);
 	ptrFontBankGothic = (struct font *)mempAllocBytesInBank(len, MEMPOOL_STAGE);
 	ptrFontBankGothicChars = ptrFontBankGothic->chars;
 
@@ -195,7 +195,7 @@ void load_font_tables(void)
 			((uintptr_t)ptrFontBankGothicChars[i].pixeldata + (uintptr_t)ptrFontBankGothic);
 	}
 
-    len = (romptr_t)&_fontzurichboldSegmentEnd - (romptr_t)&_fontzurichboldSegmentStart;
+    len = (romptr_t)((uintptr_t)&_fontzurichboldSegmentEnd - (uintptr_t)&_fontzurichboldSegmentStart);
 	ptrFontZurichBold = (struct font *)mempAllocBytesInBank(len, MEMPOOL_STAGE);
 	ptrFontZurichBoldChars = ptrFontZurichBold->chars;
 

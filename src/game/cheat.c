@@ -22,6 +22,7 @@
 #include "lv.h"
 #include "port_game.h"
 #include "cartconst.h" /* CART_K: constants this cart's code holds (cartconst.c) */
+#include <stdio.h>
 #include <string.h> /* memcpy: a float read off the cart */
 
 //#include "chraicommands.h" /* needed for ai list commands, remove when moving global ai lists to chraicommands/chrai */

@@ -23,6 +23,7 @@
 #include "player.h"
 #include "propobj.h"
 #include "stan.h"
+#include <stdio.h>
 #include <assert.h>
 #include <bondaicommands.h>
 #include <bondgame.h>

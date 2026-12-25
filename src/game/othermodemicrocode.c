@@ -6,6 +6,7 @@
 #include "othermodemicrocode.h"
 #include "gbi_extension.h"
 #include "port_game.h"
+#include "port_hostptr.h"
 #include <stdio.h>
 
 s32 is_less_than_certain_power_of_2(int number)
@@ -373,7 +374,7 @@ void texSelect(Gfx **gdlptr, struct sImageTableEntry *tconfig, u32 arg2, s32 arg
             }
         }
 
-        aa = PHYS_TO_K0(tconfig->index);
+        aa = (u16 *) portWord32ToPtr(tconfig->index);
         tex = texFindInPool((aa)[-4], NULL);
 
         /* PORT: compiled-in model files load their textures into

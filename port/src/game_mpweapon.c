@@ -9,6 +9,7 @@
 #include "port_game.h"
 #include "game_mpweapon.h"
 #include <stdio.h>
+#include <string.h>
 
 
 struct s_mp_weapon_set mp_weapon_set_custom[8];

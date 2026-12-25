@@ -756,5 +756,92 @@ sImageTableEntry s_mpstageselimages[] = {
     {IMAGE_MP_RANDOM, 0x44, 0x2C, 0, G_IM_FMT_I, G_IM_SIZ_8b, G_TX_CLAMP, G_TX_CLAMP, 0}      // bg/where
 };
 
+#ifndef TARGET_N64
+#include <stdlib.h>
+#include <string.h>
+
+/* Snapshot and restore every mutable oddtextures.c array individually by symbol
+ * and size so stage resets never depend on compiler/linker symbol ordering
+ * (Clang + -fdata-sections on Android places globalDL_* before s_mpstageselimages,
+ * reversing GCC's span assumption). */
+void portOddTexturesReset(void)
+{
+    struct odd_span { void *ptr; size_t size; };
+    static const struct odd_span spans[] = {
+        { globalDL_0x000, sizeof(globalDL_0x000) },
+        { globalDL_0x078, sizeof(globalDL_0x078) },
+        { globalDL_0x120, sizeof(globalDL_0x120) },
+        { globalDL_0x1c8, sizeof(globalDL_0x1c8) },
+        { globalDL_0x270, sizeof(globalDL_0x270) },
+        { globalDL_0x318, sizeof(globalDL_0x318) },
+        { globalDL_0x3c0, sizeof(globalDL_0x3c0) },
+        { globalDL_0x468, sizeof(globalDL_0x468) },
+        { globalDL_0x510, sizeof(globalDL_0x510) },
+        { globalDL_0x5b8, sizeof(globalDL_0x5b8) },
+        { globalDL_0x660, sizeof(globalDL_0x660) },
+        { globalDL_0x708, sizeof(globalDL_0x708) },
+        { globalDL_0x7b0, sizeof(globalDL_0x7b0) },
+        { globalDL_0x858, sizeof(globalDL_0x858) },
+        { globalDL_0x900, sizeof(globalDL_0x900) },
+        { globalDL_0x9a8, sizeof(globalDL_0x9a8) },
+        { globalDL_0xa50, sizeof(globalDL_0xa50) },
+        { s_genericimage, sizeof(s_genericimage) },
+        { s_impactimages, sizeof(s_impactimages) },
+        { s_explosion_smokeimages, sizeof(s_explosion_smokeimages) },
+        { s_scattered_explosions, sizeof(s_scattered_explosions) },
+        { s_flareimage1, sizeof(s_flareimage1) },
+        { s_flareimage2, sizeof(s_flareimage2) },
+        { s_flareimage3, sizeof(s_flareimage3) },
+        { s_flareimage4, sizeof(s_flareimage4) },
+        { s_flareimage5, sizeof(s_flareimage5) },
+        { s_ammo9mmimage, sizeof(s_ammo9mmimage) },
+        { s_rifleammoimage, sizeof(s_rifleammoimage) },
+        { s_shotgunammoimage, sizeof(s_shotgunammoimage) },
+        { s_knifeammoimage, sizeof(s_knifeammoimage) },
+        { s_glammoimage, sizeof(s_glammoimage) },
+        { s_rocketammoimage, sizeof(s_rocketammoimage) },
+        { s_genericmineammoimage, sizeof(s_genericmineammoimage) },
+        { s_grenadeammoimage, sizeof(s_grenadeammoimage) },
+        { s_magnumammoimage, sizeof(s_magnumammoimage) },
+        { s_goldengunammoimage, sizeof(s_goldengunammoimage) },
+        { s_remotemineammoimage, sizeof(s_remotemineammoimage) },
+        { s_timedmineammoimage, sizeof(s_timedmineammoimage) },
+        { s_proxmineammoimage, sizeof(s_proxmineammoimage) },
+        { s_tankammoimage, sizeof(s_tankammoimage) },
+        { s_glassoverlayimage, sizeof(s_glassoverlayimage) },
+        { s_crosshairimage, sizeof(s_crosshairimage) },
+        { s_betacrosshairimage, sizeof(s_betacrosshairimage) },
+        { s_monitorimages, sizeof(s_monitorimages) },
+        { s_skywaterimages, sizeof(s_skywaterimages) },
+        { s_mainfolderimages, sizeof(s_mainfolderimages) },
+        { s_mpradarimages, sizeof(s_mpradarimages) },
+        { s_mpcharselimages, sizeof(s_mpcharselimages) },
+        { s_mpstageselimages, sizeof(s_mpstageselimages) }
+    };
+    static unsigned char *pristine;
+    size_t i, off;
+
+    if (pristine == NULL) {
+        size_t total = 0;
+        for (i = 0; i < sizeof(spans) / sizeof(spans[0]); i++) {
+            total += spans[i].size;
+        }
+        pristine = (unsigned char *) malloc(total);
+        if (pristine != NULL) {
+            for (i = 0, off = 0; i < sizeof(spans) / sizeof(spans[0]); i++) {
+                memcpy(pristine + off, spans[i].ptr, spans[i].size);
+                off += spans[i].size;
+            }
+        }
+    } else {
+        for (i = 0, off = 0; i < sizeof(spans) / sizeof(spans[0]); i++) {
+            memcpy(spans[i].ptr, pristine + off, spans[i].size);
+            off += spans[i].size;
+        }
+    }
+}
+#endif
+
+
 
 

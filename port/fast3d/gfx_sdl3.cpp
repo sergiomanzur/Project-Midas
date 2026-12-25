@@ -20,7 +20,11 @@
 #include "icon_rgba.h"  /* the window icon (scripts/port/make_icon.py) */
 #ifdef __ANDROID__
 #include "port_android_audio.h"
+extern "C" void portRenderThreadAndroidPause(void);
+extern "C" void portRenderThreadAndroidResume(void);
 static SDL_AtomicInt s_AndroidBackgrounded;
+static SDL_Window* wnd;
+static SDL_GLContext ctx;
 static bool SDLCALL android_lifecycle_watch(void *userdata, SDL_Event *event) {
     (void) userdata;
     if (event == NULL) {
@@ -28,15 +32,32 @@ static bool SDLCALL android_lifecycle_watch(void *userdata, SDL_Event *event) {
     }
     switch (event->type) {
         case SDL_EVENT_WILL_ENTER_BACKGROUND:
+            SDL_SetAtomicInt(&s_AndroidBackgrounded, 1);
+            portAndroidAudioQueueEvent(event);
+            /* Hand GLES context back to main thread BEFORE SDL3 calls
+             * android_egl_context_backup(), so SDL saves the real ctx and
+             * releases the dying EGLSurface cleanly. */
+            portRenderThreadAndroidPause();
+            break;
         case SDL_EVENT_DID_ENTER_BACKGROUND:
         case SDL_EVENT_TERMINATING:
             SDL_SetAtomicInt(&s_AndroidBackgrounded, 1);
             portAndroidAudioQueueEvent(event);
+            portRenderThreadAndroidPause();
             break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
+        case SDL_EVENT_DID_ENTER_FOREGROUND: {
+            /* SDL3 already called android_egl_context_restore() on the main
+             * thread with the recreated EGLSurface; pick up the restored ctx
+             * (in case the driver recreated it) before handing back to ge-render. */
+            SDL_GLContext cur = SDL_GL_GetCurrentContext();
+            if (cur != NULL) {
+                ctx = cur;
+            }
             SDL_SetAtomicInt(&s_AndroidBackgrounded, 0);
             portAndroidAudioQueueEvent(event);
+            portRenderThreadAndroidResume();
             break;
+        }
         default:
             break;
     }
@@ -54,8 +75,10 @@ __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 }
 #endif
 
+#ifndef __ANDROID__
 static SDL_Window* wnd;
 static SDL_GLContext ctx;
+#endif
 /* [display] renderer=gpu (gfx_sdl_renderer_request, before init): the windows
  * are claimed by an SDL_GPU device instead of sharing a GL context. gpu_dev
  * stays NULL with renderer=gl and when the GPU path fell back to GL. */

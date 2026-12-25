@@ -56,7 +56,10 @@
 #include "chrai.h"
 #include "bondinv.h"
 #include "gun.h"
+#include "dyn.h"
 #include "port_game.h"
+
+extern ModelRoData_BoundingBoxRecord *chrobjGetBboxFromObjFile(ModelFileHeader *obj);
 
 #define MODE_SEATS   8
 #define MODE_WORDS   PORT_MODE_WORDS

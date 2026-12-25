@@ -54,6 +54,9 @@ static s32 s_RtTaskPending;
 static s32 s_RtCompleted;        /* finished frames not yet drained by the pump */
 static s32 s_RtQuit;
 static s32 s_RtActive;
+#ifdef __ANDROID__
+static s32 s_RtPausedForBg;     /* render thread was parked across Android pause */
+#endif
 static s32 s_RtSeenTickHz = -2; /* s_CfgTickHz / s_CfgRenderThread the last */
 static s32 s_RtSeenMode = -2;   /* decision saw (portRenderThreadFollowTick) */
 static s32 s_RtAtexitArmed;     /* atexit(portRenderThreadStop) once per process */
@@ -245,8 +248,50 @@ void portRenderThreadStopForExit(void)
     extern volatile int g_PortExiting;   /* crash_handlers.c: a normal quit has begun */
 
     g_PortExiting = 1;   /* before the join: that can be the part that never returns */
+#ifdef __ANDROID__
+    s_RtPausedForBg = 0;
+#endif
     portRenderThreadStop();
 }
+
+#ifdef __ANDROID__
+/* Android SDL3 pause/resume lifecycle (SDL_androidevents.c):
+ * Android_OnPause() runs android_egl_context_backup() on the main thread right
+ * after SDL_EVENT_WILL_ENTER_BACKGROUND, and Android_OnResume() runs
+ * android_egl_context_restore() on the main thread right before
+ * SDL_EVENT_DID_ENTER_FOREGROUND. When ge-render owns the GLES context, the
+ * main thread had SDL_GL_GetCurrentContext() == NULL, so SDL3 failed to save
+ * or rebind the context onto the recreated EGLSurface (leaving a permanent
+ * black screen and EGL_BAD_SURFACE). Park ge-render on the main thread before
+ * backup and hand the restored context back on resume. */
+void portRenderThreadAndroidPause(void)
+{
+    extern void gfx_sdl_gl_make_current(void);
+    extern void gfx_set_async_mode(int on);
+
+    if (!s_RtActive)
+    {
+        return;
+    }
+    portRenderThreadStop();
+    gfx_sdl_gl_make_current();
+    gfx_set_async_mode(0);
+    s_RtPausedForBg = 1;
+}
+
+void portRenderThreadAndroidResume(void)
+{
+    extern void gfx_async_apply_pending(void);
+
+    if (!s_RtPausedForBg)
+    {
+        return;
+    }
+    s_RtPausedForBg = 0;
+    gfx_async_apply_pending();
+    portRenderThreadStart();
+}
+#endif
 
 /* the [display] render_thread rule, one copy: -1 auto = ON when tickhz != 60 */
 static s32 portRenderThreadWanted(void)

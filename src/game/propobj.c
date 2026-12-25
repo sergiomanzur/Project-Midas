@@ -8166,7 +8166,7 @@ Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorR
         vertices[2] = rodata->DisplayListCollisions.Vertices[2];
         vertices[3] = rodata->DisplayListCollisions.Vertices[3];
 
-        if ((u32)screen->tconfig < 100)
+        if ((uintptr_t)screen->tconfig < 100u)
         {
             /* a cart's script can name a monitor image past the table the
              * port holds (Gasworks 50/51/59, Hill Base 57, the Compilation
@@ -8177,7 +8177,7 @@ Gfx *process_monitor_animation_microcode(Model *model, ModelNode *node, MonitorR
                 tconfig = NULL;
             }
             else
-            tconfig = &monitorimages[(s32)screen->tconfig];
+            tconfig = &monitorimages[(uintptr_t)screen->tconfig];
         }
         else 
         {
@@ -9713,7 +9713,7 @@ bool bgTestHitOnObj(coord3d *arg0, coord3d *arg1, coord3d *arg2, Gfx *gdl, Gfx *
                 }
                 else
                 {
-                    vtxbase = (Vertex *) ((((s32) vertices) + (vaddr & 0x00ffffff)) - (op << 4));
+                    vtxbase = (Vertex *) ((((u8 *) vertices) + (vaddr & 0x00ffffff)) - (op << 4));
                 }
             }
             gdl++;
@@ -16218,7 +16218,7 @@ void sub_GAME_7F056690(void)
                 if (sub_GAME_7F04B590(s1->model->obj, t0) != 0)
                 {
                     new_var = (void *) MODEL_RWDATA_SLOT(s3->datas, s0->RwDataIndex);
-                    if ((s32)s0->Vertices != (s32)*new_var)
+                    if ((const void *)s0->Vertices != (const void *)*new_var)
                     {
                         objFreePermanently(s1, 1);
                         return;

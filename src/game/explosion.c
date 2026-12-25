@@ -2019,7 +2019,7 @@ Gfx *explosionRenderFlyingParticles(Gfx *gdl)
     for (i = 0; i < (g_PortFlyingParticlesLive ? max_particles : 0); i++)
     {
         // HACK: regalloc has instructions backwards.
-        particles = (struct FlyingParticles *)(u32)g_FlyingParticlesBuffer + i;
+        particles = &g_FlyingParticlesBuffer[i];
 
         if (particles->unk00 > 0)
         {

@@ -4854,7 +4854,7 @@ void sub_GAME_7F073038(ModelRenderData *renderdata, struct sImageTableEntry *tco
 }
 
 
-void sub_GAME_7F07306C(s32 param_1,struct Model *param_2,struct ModelNode *param_3)
+void sub_GAME_7F07306C(ModelRenderData *param_1, struct Model *param_2, struct ModelNode *param_3)
 {
     return;
 }
@@ -5120,13 +5120,13 @@ void dotube(ModelRenderData* renderdata, Model* model, ModelNode* node)
 }
 
 
-void sub_GAME_7F0737EC(s32 param_1,struct Model *param_2, struct ModelNode *param_3)
+void sub_GAME_7F0737EC(ModelRenderData *param_1, struct Model *param_2, struct ModelNode *param_3)
 {
     return;
 }
 
 
-void sub_GAME_7F0737FC(s32 param_1,struct Model *param_2,struct ModelNode *param_3)
+void sub_GAME_7F0737FC(ModelRenderData *param_1, struct Model *param_2, struct ModelNode *param_3)
 {
     return;
 }
@@ -5470,7 +5470,7 @@ void doshadow(ModelRenderData *renderdata, Model *model, ModelNode *node)
 }
 
 
-void sub_GAME_7F074514(s32 param_1,struct Model *param_2,struct ModelNode *param_3)
+void sub_GAME_7F074514(ModelRenderData *param_1, struct Model *param_2, struct ModelNode *param_3)
 {
     return;
 }
@@ -5615,7 +5615,7 @@ void sub_GAME_7F074790(ModelRenderData* arg0, Model* arg1)
 {
     subcalcpos(arg1);
     subcalcmatrices(arg0, arg1);
-    subdraw((s32) arg0, arg1);
+    subdraw(arg0, arg1);
 }
 
 
@@ -6116,7 +6116,8 @@ s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
     else if (D_80036414 != NULL) // should never be NULL after initAnimationsBuffer is called
     {
         // Get dest from this D_80036414 which points to an array. Align to 16 bytes.
-        dest = ((u32) (D_80036414->animBufferPtr2 + 15) >> 4) * 16;
+        uintptr_t destptr = (((uintptr_t)D_80036414->animBufferPtr2 + 15u) & ~(uintptr_t)15u);
+        dest = (u32)destptr;
         ret = dest;
 
         // Get source of this animation in ROM with the offset of the frame we'll load
@@ -6132,14 +6133,14 @@ s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused)
         size = ((u32) (frameSize + 15) >> 4) * 16;
 
         // This copies one animation frame from ROM to the destination in RAM
-        romCopy((void *)(uintptr_t)dest, (void *)(uintptr_t)(u32)source, size);
+        romCopy((void *)destptr, (void *)(uintptr_t)(u32)source, size);
 
         // Increment this which serves nothing
         D_80036414->uselessPointer += 1;
 
         // Set this to point to the end of the copied frame
         // This allows to copy another frame after this one
-        D_80036414->animBufferPtr2 = dest + size;
+        D_80036414->animBufferPtr2 = (char *)(destptr + size);
     }
     return ret;
 }

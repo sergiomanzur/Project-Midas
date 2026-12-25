@@ -48,6 +48,10 @@
 #include "stan.h"
 #include "gbi_extension.h"
 #include "port_game.h"
+#include "port_hostptr.h"
+#include <stdlib.h>
+
+extern void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidth, s32 theight, s32 arg5, s32 hasmips);
 
 
 #ifdef REFRESH_PAL
@@ -2395,7 +2399,7 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
 
     for (i = 0; i < objheader->numMatrices; i++)
     {
-        matrix_4x4_copy((u32)modelstack.render_pos + i * sizeof(Mtxf), &sp41c);
+        matrix_4x4_copy(&modelstack.render_pos[i].pos, &sp41c);
         matrix_4x4_f32_to_s32(&sp41c, &modelstack.render_pos[i]);
     }
 
@@ -2630,7 +2634,7 @@ Gfx* watchRenderController(Gfx* gdl, Mtxf* basemtx, s32 envcolour, bool animateb
 
         for (i = 0; i < objheader->numMatrices; i++)
         {
-            matrix_4x4_copy((u32)modelstack.render_pos + i * sizeof(Mtxf), &sp41c);
+            matrix_4x4_copy(&modelstack.render_pos[i].pos, &sp41c);
             matrix_4x4_f32_to_s32(&sp41c, &modelstack.render_pos[i]);
         }
 
@@ -3135,7 +3139,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     struct PropRecord *temp_v0_8;
     Weapon1PTransformKeyframe *sp74;
     f32 temp_f0_2;
-    u32 var_a0_2;
+    Weapon1PTransformKeyframe *var_a0_2;
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -3191,7 +3195,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     Weapon1PTransformKeyframe *sp74;
     struct PropRecord *temp_v0_8;
     f32 temp_f0_2;
-    u32 var_a0_2;
+    Weapon1PTransformKeyframe *var_a0_2;
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -3246,7 +3250,7 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
     Weapon1PTransformKeyframe *sp74;
     struct PropRecord *temp_v0_8;
     f32 temp_f0_2;
-    u32 var_a0_2;
+    Weapon1PTransformKeyframe *var_a0_2;
     f32 temp_v1_9;
     struct hand *temp_v1_5;
     f32 un_f32_num = 0.0f;
@@ -4641,11 +4645,11 @@ void gunTickHandState(enum GUNHAND hand, s32 triggerOn)
             || (handptr->weapon_action_state == GUN_ANIM_STATE_KNIFE_SLASH1_STRIKE)
             || (handptr->weapon_action_state == GUN_ANIM_STATE_KNIFE_SLASH1_RECOVER))
         {
-            var_a0_2 = D_80034CA4;
+            var_a0_2 = (Weapon1PTransformKeyframe *) D_80034CA4;
         }
         else
         {
-            var_a0_2 = D_80034E0C;
+            var_a0_2 = (Weapon1PTransformKeyframe *) D_80034E0C;
         }
 
         if (gunSample1PTransform(var_a0_2, sp88, &handptr->field_8EC, hand) != 0)
@@ -6947,7 +6951,7 @@ Gfx *gunDrawHudInteger(Gfx *gdl, s32 value, s32 x, s32 halign, s32 y, s32 valign
  * is looked up in THIS cart's table layout first (port/src/global_images.c,
  * which a cart that moved the ammo arrays needs); the stock stride map is
  * the fallback. */
-u32 portAmmoIconPtr(u32 icon)
+struct sImageTableEntry *portAmmoIconPtr(u32 icon)
 {
     extern struct sImageTableEntry *ammo9mmimage, *rifleammoimage,
         *shotgunammoimage, *knifeammoimage, *glaunchammoimage,
@@ -6971,20 +6975,20 @@ u32 portAmmoIconPtr(u32 icon)
         {
             if (e == *slots[idx])
             {
-                return (u32) e;   /* an ammo icon record, where THIS cart keeps it */
+                return e;   /* an ammo icon record, where THIS cart keeps it */
             }
         }
     }
     if (icon < 0x02000C84u)
     {
-        return 0;
+        return NULL;
     }
     idx = (icon - 0x02000C84u) / 12u;
     if (idx >= 14u || ((icon - 0x02000C84u) % 12u) != 0)
     {
-        return 0;
+        return NULL;
     }
-    return (u32) *slots[idx];
+    return *slots[idx];
 }
 
 /**
@@ -7182,8 +7186,8 @@ static Gfx *portDrawMpPlayerName(Gfx *gdl)
             static s32 dx, dy, read;
             const ITEM_IDS wr = getCurrentPlayerWeaponId(GUNRIGHT);
             const s32 ammotype = (wr != ITEM_UNARMED) ? get_ammo_type_for_weapon(wr) : 0;
-            const u32 icon = (ammotype != 0) ? portAmmoIconPtr(ammo_related[ammotype].IconImage) : 0;
-            const s32 iconw = (icon != 0) ? ((u8 *) icon)[4] : 5;
+            struct sImageTableEntry *icon = (ammotype != 0) ? portAmmoIconPtr(ammo_related[ammotype].IconImage) : NULL;
+            const s32 iconw = (icon != NULL) ? (s32) icon->width : 5;
             s32 dh = 0, dw = 0;
 
             if (!read)
@@ -7284,9 +7288,9 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
     s32 rightx;
     s32 reserveammo;
     s32 magammo;
-    u32 imageoffset_r;
+    struct sImageTableEntry *imageoffset_r;
     s32 textwidth_r;
-    u32 imageoffset_l;
+    struct sImageTableEntry *imageoffset_l;
     s32 textwidth_l = 0; /* read at the mission-timer call even with no left icon */
 
     if (g_CurrentPlayer->gunammooff == 0)
@@ -7331,8 +7335,7 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     && g_CurrentPlayer->hands[0].weapon_action_state != GUN_ANIM_STATE_SWITCH_HOLD
                     && !bondwalkItemCheckBitflags(weapon_right, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
                 {
-                    imageoffset_r = ammo_related[ammotype].IconImage;
-                    imageoffset_r = portAmmoIconPtr(imageoffset_r);
+                    imageoffset_r = portAmmoIconPtr(ammo_related[ammotype].IconImage);
                     textwidth_r = 5;
                     if (hudLayoutWide())
                     {   /* HUD Centering 16:9: right-hand ammo hugs the window's
@@ -7346,16 +7349,16 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     /* HUD Scale: laid out from the view's bottom-right corner */
                     gdl = portHudScaleBegin(gdl, (f32) (viGetViewLeft() + viGetViewWidth()), (f32) (viGetViewTop() + viGetViewHeight()));
 
-                    if (imageoffset_r != 0)
+                    if (imageoffset_r != NULL)
                     {
-                        gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset_r, (getPlayer_c_screenleft() + getPlayer_c_screenwidth()) - (f32)rightx, -1.0f,
+                        gdl = set_rgba_redirect_generate_microcode(gdl, imageoffset_r, (getPlayer_c_screenleft() + getPlayer_c_screenwidth()) - (f32)rightx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 0,
 #else
                             (viGetViewTop() + viGetViewHeight()) - 20, 0,
 #endif
                             ammo_related[ammotype].IconYOffset, 1);
-                        textwidth_r = ((u8 *)imageoffset_r)[4];
+                        textwidth_r = imageoffset_r->width;
                     }
 
                     gdl = microcode_constructor(gdl);
@@ -7453,8 +7456,7 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     && g_CurrentPlayer->hands[1].weapon_action_state != GUN_ANIM_STATE_SWITCH_HOLD
                     && !bondwalkItemCheckBitflags(weapon_left, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
                 {
-                    imageoffset_l = ammo_related[ammotype].IconImage;
-                    imageoffset_l = portAmmoIconPtr(imageoffset_l);
+                    imageoffset_l = portAmmoIconPtr(ammo_related[ammotype].IconImage);
                     textwidth_l = 5;
                     if (hudLayoutWide())
                     {   /* HUD Centering 16:9: left-hand (dual-wield) ammo hugs
@@ -7465,16 +7467,16 @@ Gfx *generate_ammo_total_microcode(Gfx *gdl)
                     /* HUD Scale: laid out from the view's bottom-left corner */
                     gdl = portHudScaleBegin(gdl, (f32) viGetViewLeft(), (f32) (viGetViewTop() + viGetViewHeight()));
 
-                    if (imageoffset_l != 0)
+                    if (imageoffset_l != NULL)
                     {
-                        gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset_l, getPlayer_c_screenleft() + (f32)leftx, -1.0f,
+                        gdl = set_rgba_redirect_generate_microcode(gdl, imageoffset_l, getPlayer_c_screenleft() + (f32)leftx, -1.0f,
 #if defined(VERSION_EU)
                             (viGetViewTop() + viGetViewHeight()) - 30, 1,
 #else
                             (viGetViewTop() + viGetViewHeight()) - 20, 1,
 #endif
                             ammo_related[ammotype].IconYOffset, 1);
-                        textwidth_l = ((u8 *)imageoffset_l)[4];
+                        textwidth_l = imageoffset_l->width;
                     }
 
                     gdl = microcode_constructor(gdl);
@@ -7614,7 +7616,7 @@ Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl)
     s32 ammotype;
     s32 reserveammo;
     s32 magammo;
-    u32 imageoffset;
+    struct sImageTableEntry *imageoffset;
     s32 textwidth;
     s32 pad;
 
@@ -7630,23 +7632,22 @@ Gfx *gunDrawWatchAmmoDisplay(Gfx *gdl)
             && g_CurrentPlayer->hands[GUNRIGHT].weapon_action_state != GUN_ANIM_STATE_SWITCH_HOLD
             && !bondwalkItemCheckBitflags(item, WEAPONSTATBITFLAG_HIDE_AMMO_DISPLAY))
         {
-            imageoffset = ammo_related[ammotype].IconImage;
-            imageoffset = portAmmoIconPtr(imageoffset);
+            imageoffset = portAmmoIconPtr(ammo_related[ammotype].IconImage);
             textwidth = 5;
 
             get_ptr_item_statistics(item);
 
-            if (imageoffset != 0)
+            if (imageoffset != NULL)
             {
 
                 // Draw the ammo icon
 #if defined(VERSION_EU)
-                gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset, 200.0f, 208.0f, (viGetViewTop() + viGetViewHeight()) - 30, 0, ammo_related[ammotype].IconYOffset, 1);
+                gdl = set_rgba_redirect_generate_microcode(gdl, imageoffset, 200.0f, 208.0f, (viGetViewTop() + viGetViewHeight()) - 30, 0, ammo_related[ammotype].IconYOffset, 1);
 #else
-                gdl = set_rgba_redirect_generate_microcode(gdl, (u8 *)imageoffset, 200.0f, 180.0f, (viGetViewTop() + viGetViewHeight()) - 20, 0, ammo_related[ammotype].IconYOffset, 1);
+                gdl = set_rgba_redirect_generate_microcode(gdl, imageoffset, 200.0f, 180.0f, (viGetViewTop() + viGetViewHeight()) - 20, 0, ammo_related[ammotype].IconYOffset, 1);
 #endif
 
-                textwidth = ((u8 *)imageoffset)[4];
+                textwidth = imageoffset->width;
             }
 
             gdl = microcode_constructor(gdl);
@@ -7817,7 +7818,7 @@ static s32 portXhairPrecise(void)
     return env;
 }
 
-static void portDrawTargetPlus(s32 *gdl)
+static void portDrawTargetPlus(intptr_t *gdl)
 {
     Gfx *g = (Gfx *) *gdl;
     f32 reachx = portAimReachX();
@@ -7921,7 +7922,7 @@ static void portDrawTargetPlus(s32 *gdl)
     {
         PORT_HUD_ANCHOR_OFF(g);
     }
-    *gdl = (s32) g;
+    *gdl = (intptr_t) g;
 }
 
 /* PORT: sp54's address goes out as a Gfx ** (texSelect, the sight draws), so it
@@ -7980,7 +7981,7 @@ void gunDrawSight(intptr_t *gdl) {
                     if ((g->words.w0 >> 24) == (u32) (u8) G_SETTIMG
                         && g->words.w1 == (u32) (uintptr_t) crosshairimage->index)
                     {
-                        g->words.w1 = (u32) (uintptr_t) copy;
+                        g->words.w1 = portPtrToWord32(copy);
                     }
                 }
             }
@@ -8009,14 +8010,14 @@ void gunDrawSight(intptr_t *gdl) {
             {
                 Gfx *agdl = (Gfx *) sp54;
                 PORT_HUD_ANCHOR(agdl, PORT_HUD_ANCHOR_SPAN);
-                sp54 = (s32) agdl;
+                sp54 = (intptr_t) agdl;
                 xypos[0] = bondviewAimUnpinX(xypos[0]);
                 halfedxy[0] = halfedxy[0] / g_bondviewSceneWideFactor;
             }
             {   /* HUD Scale: the sight shrinks about the aim point */
                 Gfx *agdl = (Gfx *) sp54;
                 agdl = portHudScaleBegin(agdl, xypos[0], xypos[1]);
-                sp54 = (s32) agdl;
+                sp54 = (intptr_t) agdl;
             }
             /* CROSSHAIR COLOUR: bondwalk2.c owns the tint-or-vanilla
              * decision for every crosshair sprite in the game. */
@@ -8030,13 +8031,13 @@ void gunDrawSight(intptr_t *gdl) {
             {
                 Gfx *agdl = (Gfx *) sp54;
                 agdl = portHudScaleEnd(agdl);
-                sp54 = (s32) agdl;
+                sp54 = (intptr_t) agdl;
             }
             if (reachx > 1.001f)
             {
                 Gfx *agdl = (Gfx *) sp54;
                 PORT_HUD_ANCHOR_OFF(agdl);
-                sp54 = (s32) agdl;
+                sp54 = (intptr_t) agdl;
             }
         }
         *gdl = sp54;

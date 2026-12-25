@@ -279,7 +279,7 @@ void lvInit(void)
     s32 size;
 
     debTryAdd(&lvl_c_debug_notice_list, "lv_c_debug");
-    size = (s32)&_fontdlSegmentRomEnd - (s32)&_fontdlSegmentRomStart;
+    size = (s32)((uintptr_t)&_fontdlSegmentRomEnd - (uintptr_t)&_fontdlSegmentRomStart);
     lvl_c_debug_notice_list = 1;
     ptr_font_DL = mempAllocBytesInBank(size, MEMPOOL_PERMANENT);
     romCopy(ptr_font_DL, &_fontdlSegmentRomStart, size);
@@ -597,8 +597,12 @@ void lvlStageLoad(s32 stage)
 
         set_cur_player(0);
 #ifdef GE_MODDED_CHEATS
-        /* Resolve Simulant resources and prime their animated-model slots
-         * while lvlReset still owns exact-size allocation. */
+        /* Reset solo third-person body state across stage transitions, and
+         * resolve Simulant resources while lvlReset still owns exact-size allocation. */
+        {
+            extern void thirdPersonReset(void);
+            thirdPersonReset();
+        }
         modMpBotsPrepareStage();
 #endif
     }

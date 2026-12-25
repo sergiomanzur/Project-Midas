@@ -251,24 +251,11 @@ void texReset(void)
     /* The PC texture bank is compiled in and texLoad/texSelect overwrite its ids
      * with pointers in place, so snapshot the pristine bytes on first call and
      * restore them on every later stage load (otherwise the second load reads
-     * pointers as ids and crashes). The bounds rely on oddtextures.c being one
-     * TU built -fno-toplevel-reorder, contiguous from s_mpstageselimages to
-     * globalDL_0x000 (+0x78). */
+     * pointers as ids and crashes). Done per-symbol inside oddtextures.c so
+     * Clang/-fdata-sections symbol ordering cannot break the snapshot. */
     {
-        extern void *s_mpstageselimages;
-        extern Gfx *globalDL_0x000;
-        static u8 *pristine;
-        u8 *lo = (u8 *) &s_mpstageselimages;
-        u8 *hi = (u8 *) &globalDL_0x000 + 0x78;
-
-        if (pristine == NULL) {
-            pristine = malloc(hi - lo);
-            if (pristine != NULL) {
-                memcpy(pristine, lo, hi - lo);
-            }
-        } else {
-            memcpy(lo, pristine, hi - lo);
-        }
+        extern void portOddTexturesReset(void);
+        portOddTexturesReset();
     }
 
     /* then THIS cart's sImageTableEntry records over the compiled ones

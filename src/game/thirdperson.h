@@ -9,6 +9,7 @@
  * first-person eye along the view, so the crosshair at the centre of the screen keeps pointing at
  * what a shot from the eye hits. */
 s32 thirdPersonActive(void);
+void thirdPersonReset(void);
 void thirdPersonSpPrepareCinematic(void);
 void thirdPersonSpTick(void);
 void thirdPersonAdjustCamera(coord3d *pos, coord3d *look, coord3d *up);

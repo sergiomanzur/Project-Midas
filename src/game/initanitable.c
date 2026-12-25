@@ -283,7 +283,7 @@ void alloc_load_expand_ani_table(void)
 #endif
     initAnimationsBuffer(&D_80029D60, &animMsgQ, &dword_CODE_bss_80069458);
     
-    animsDataSegmentSize = (s32)&_animation_dataSegmentEnd - (s32)&_animation_dataSegmentStart;
+    animsDataSegmentSize = (s32)((uintptr_t)&_animation_dataSegmentEnd - (uintptr_t)&_animation_dataSegmentStart);
     {
         animsDataSegmentSize = portAnimDataSize(); /* this cart's, not the stock End-Start */
     }

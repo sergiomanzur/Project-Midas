@@ -1825,18 +1825,15 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                 gdl = textRender(gdl, &x, &y, rankbuffer, ptrFontBankGothicChars, ptrFontBankGothic, 0x00ff00b0, viewleft, h1, 0, 0);
             }
  
-            q = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1C_P)); /* P */
- 
-            // Must remain a comma expression for matching
-            h2 = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1D_KILLS)), /* KILLS */
-                sprintf(rankbuffer, ascii_pnum_KILLS, (char *) q, curplayernum + 1, (char *) h2); /* -> "P<n> KILLS" */
-            {   /* PORT: the profile's name is shown instead of P1 to P4 in game
-                 * - port_profiles.c; NULL = none */
+            {
+                char *pstr = (char *) langGet(getStringID(LMPMENU, MPMENU_STR_1C_P)); /* P */
+                char *lbl = (char *) langGet(getStringID(LMPMENU, MPMENU_STR_1D_KILLS)); /* KILLS */
                 const char *pname = portProfilePlayerLabel(curplayernum);
 
+                sprintf(rankbuffer, ascii_pnum_KILLS, pstr, curplayernum + 1, lbl); /* -> "P<n> KILLS" */
                 if (pname != NULL)
                 {
-                    snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, (char *) h2);
+                    snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, lbl);
                 }
             }
  
@@ -1908,18 +1905,15 @@ Gfx *mp_watch_menu_display(Gfx *gdl)
                 gdl = textRender(gdl, &x, &y, rankbuffer, ptrFontBankGothicChars, ptrFontBankGothic, 0x00ff00b0, viewleft, h1, 0, 0);
             }
  
-            q = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1C_P)); /* P */
- 
-            // Must remain a comma expression for matching.
-            h2 = (s32) langGet(getStringID(LMPMENU, MPMENU_STR_1E_LOSSES)), /* LOSSES */
-                sprintf(rankbuffer, ascii_pnum_LOSSES, (char *) q, curplayernum + 1, (char *) h2); /* -> "P<n> LOSSES" */
-            {   /* PORT: the profile's name is shown instead of P1 to P4 in game
-                 * - port_profiles.c; NULL = none */
+            {
+                char *pstr = (char *) langGet(getStringID(LMPMENU, MPMENU_STR_1C_P)); /* P */
+                char *lbl = (char *) langGet(getStringID(LMPMENU, MPMENU_STR_1E_LOSSES)); /* LOSSES */
                 const char *pname = portProfilePlayerLabel(curplayernum);
 
+                sprintf(rankbuffer, ascii_pnum_LOSSES, pstr, curplayernum + 1, lbl); /* -> "P<n> LOSSES" */
                 if (pname != NULL)
                 {
-                    snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, (char *) h2);
+                    snprintf(rankbuffer, sizeof(rankbuffer), "%s %s", pname, lbl);
                 }
             }
  

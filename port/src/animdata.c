@@ -115,8 +115,22 @@ u32 portAnimDataSize(void)
  * host buffer for a larger cart's (the N64 mod's loader also bypasses memp) */
 void *portAnimDataHome(void)
 {
+#if defined(__ANDROID__) && UINTPTR_MAX > 0xFFFFFFFFu
+    extern void *portAllocHigh(u32 size);
+    static unsigned char *home;
+    if (s_AnimDataSize <= ANIM_DATA_SEG_SIZE)
+    {
+        return NULL;
+    }
+    if (home == NULL)
+    {
+        home = (unsigned char *) portAllocHigh(ANIM_DATA_SEG_SIZE + ROMDATA_ANIM_DATA_CAP);
+    }
+    return home;
+#else
     static unsigned char home[ANIM_DATA_SEG_SIZE + ROMDATA_ANIM_DATA_CAP];
     return s_AnimDataSize > ANIM_DATA_SEG_SIZE ? home : NULL;
+#endif
 }
 
 /* 0 = untouched, 1 = fully done, -1 = partial overlap (a data bug) */

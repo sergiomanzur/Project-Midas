@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.2.1
+
+### Fixed (Android `arm64-v8a` Stability & 1:1 PC Parity)
+- **Guard combat crash (`chraction.c`)**: Fixed 32-bit `(s32)` pointer truncation in `chrlvInitActAttack()` (and guard hit reactions / left-right weapon animation checks) that truncated high `libmain.so` ASLR addresses on 64-bit Android and caused a `SIGSEGV` in `modelSetAnimation2()` when engaging guards (e.g., shooting the first guard in Facility).
+- **Facility / HUD ammo icon crash (`gunfire.c`)**: Widened `portAmmoIconPtr()` from `u32` to `struct sImageTableEntry *` across all HUD and watch ammo callers, fixing `SIGSEGV` and `Bad texture format in tile 0` crashes immediately after loading into gameplay. Also fixed 64-bit melee/knife keyframe pointers and `portDrawTargetPlus()` stack pointer width.
+- **Third-person camera stage transition crash (`thirdperson.c`, `lv.c`)**: Added `thirdPersonReset()` invoked from `lvlReset()` so solo third-person body state (`g_tpSpBodyLive`) is cleanly reset between missions, along with null guards on `g_CurrentPlayer` / `prop`.
+- **Stage-reload texture corruption on Android Clang (`oddtextures.c`, `image_bank.c`)**: Replaced the fragile `hi - lo` global address-span snapshot in `texReset()` (which broke under Android Clang's `-fdata-sections` symbol reordering) with explicit per-symbol snapshot/restore via `portOddTexturesReset()`.
+- **Full 316-TU 64-bit pointer & prototype audit**: Eliminated all remaining `libmain.so` / stack / heap pointer truncations, missing return values (`front.c`), and implicit pointer/float declarations across 56 files covering menus, watch/MP scoreboards (`front.c`, `options.c`, `mpmenu.c`), models (`model.c`, `chr_b.c`, `propobj.c`), Co-Op watch (`bondview2.c`), monitor microcode (`othermodemicrocode.c`), animations (`initactorpropstuff.c`, `animdata.c`), textures (`image.c`, `port_textures.c`), and audio (`music.c`, `audi.c`, `libultra/audio`).
+- **120 Hz Android background/resume black screen (`video_thread.c`, `gfx_sdl3.cpp`)**: Fixed `EGL_BAD_SURFACE` when pressing Home or switching apps on high-refresh Android devices by parking the async render thread (`ge-render`) back onto the main thread before SDL3's `android_egl_context_backup()` and re-handing the restored GLES context on resume.
+- **Verification**: Passed a 125-run real-device playtest on Retroid Pocket 6 (`arm64-v8a`, Android 13, 120 Hz) covering all 20 campaign missions in both 1P and 3P across all 5 difficulty presets, all 14 N64 recorded combat demos, 21 weapons/gadgets + cheats, all 13 multiplayer arenas and 11 scenarios with 2–8 live Simulants, 2P–4P Co-Op, all menus, touch input, stage reloads, and 3x Home/Resume cycles with 0 crashes and 0 fatal/EGL/audit errors — alongside clean Windows x64 parity builds.
+
+## 1.2.0
+
+### New (Upstream 1.1.0 Merge + 1:1 PC & Android Parity)
+- Merged **upstream Project Midas 1.1.0** (`SDL3 3.4.18`, 64-bit architecture, 2–4 player Co-Op campaign, King of the Hill, Pad Intentions, Capture the Flag, Swop'n'Pop, 4-team support, Mirrored arenas, expanded character/head picker, Vulkan/HDR on PC, HD Font, gyro aiming, rumble, Fixes page, and `Data/Saves/midas.sav` save migration).
+- Maintained full **1:1 PC & Android parity** for custom fork features: **Simulants** (multiplayer AI bots, `mp_bots` / `mp_bot_difficulty`, automatically disabled in Co-Op) and **Third-Person Camera** (`camera_view`: Close / Shoulder / Far across Solo and Multiplayer).
+- **Universal Android Release APK** (`1.2.0-android`, `versionCode 9`): Ships `arm64-v8a` (16 KB ELF page-aligned for Android 15+) and `armeabi-v7a` in a single package with SDL3 3.4.18, GLES 3.0, AAudio, reversible DSO tag bridge, and the virtual touch controls overlay.
+
 ## 1.1.0
 
 ### Before you update

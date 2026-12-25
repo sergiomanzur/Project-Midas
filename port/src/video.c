@@ -4527,8 +4527,22 @@ s32 portExplosionCap(void)
 s32 portCameraView(void)
 {
     extern s32 get_is_ramrom_flag(void);
+    const char *env;
 
-    return get_is_ramrom_flag() != 0 ? 0 : s_CfgCameraView;
+    if (get_is_ramrom_flag() != 0)
+    {
+        return 0;
+    }
+    env = getenv("GE_CAMERA_VIEW");
+    if (env != NULL && env[0] != '\0')
+    {
+        s32 v = (s32) atoi(env);
+        if (v >= 0 && v <= 3)
+        {
+            return v;
+        }
+    }
+    return s_CfgCameraView;
 }
 
 /** midas.ini [display] mp_friendly_fire: with it off, bondview2.c drops damage

@@ -162,7 +162,7 @@ s32 initResolveAnimGroupTable(struct weapon_firing_animation_table *animconfig)
 
         do
         {
-            config->anim.anim = (struct ModelAnimation *)(((0, animoffset)) + ((s32)ptr_animation_table));
+            config->anim.anim = (struct ModelAnimation *)((u8 *)ptr_animation_table + (u32)animoffset);
             endframe = floorFloatToInt(config->unk04);
             angle16 = sub_GAME_7F0001F0(config->anim.anim, 0, endframe) & 0xffff;
             duration = config->unk04;
@@ -222,12 +222,10 @@ s32 initResolveAnimTable(struct StruckAnim *entries)
 {
     s32 count;
     struct StruckAnim *entry;
-    s32 address;
-    struct StruckAnim *ptr_animation_table_addr;
+    uintptr_t address;
 
     count = 0;
     entry = entries;
-    ptr_animation_table_addr = (struct StruckAnim *)(&ptr_animation_table);
 
     if (1);
 
@@ -235,12 +233,10 @@ s32 initResolveAnimTable(struct StruckAnim *entries)
     {
         do
         {
-            address = (*entry).struck_anim;
-            entries = ptr_animation_table_addr;
+            address = (uintptr_t)entry->struck_anim;
             count++;
             entry++;
-            ptr_animation_table_addr = (struct StruckAnim *)(&ptr_animation_table);
-            entry[-1].struck_anim = (ModelAnimation *)((*((s32 *)entries)) + (0, address));
+            entry[-1].struck_anim = (ModelAnimation *)((u8 *)ptr_animation_table + address);
         }
         while (entry->struck_anim != 0);
     }
@@ -250,7 +246,7 @@ s32 initResolveAnimTable(struct StruckAnim *entries)
 
 
 #define ANIM_PTR(anim) \
-    ((ModelAnimation *)((s32)&anim + ((s32)ptr_animation_table)))
+    ((ModelAnimation *)((u8 *)ptr_animation_table + (uintptr_t)&anim))
 
 #define ANIM_FRAC(anim) \
     ((((f32)sub_GAME_7F000290(ANIM_PTR(anim), 0, ANIM_PTR(anim)->unk04 - 1)) * 0.10000001f) / \

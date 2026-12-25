@@ -724,10 +724,11 @@ void solo_char_load(void)
          * the other two getPropForHeldItem guards. */
         if ((s32) prop >= 0)
         {
+            WeaponObjRecord *helddst_ptr;
+
             if (SOLO_CHAR_SP_BUFFERS())
             {
-                helddst      = cursor;
-                helddst      = ((s32)weaponbuf0) + helddst;
+                helddst_ptr  = (WeaponObjRecord *)(weaponbuf0 + cursor);
                 cursor       = ALIGN64_V3(cursor + sizeof(WeaponObjRecord) + 0x3f); /* 0x88 + 0x3f on N64 */
                 pitemheader  = get_ptr_itemheader_in_hand(GUNLEFT);
                 *pitemheader = *PitemZ_entries[prop].header;
@@ -741,11 +742,11 @@ void solo_char_load(void)
             }
             else
             {
-                helddst     = 0;
+                helddst_ptr = NULL;
                 pitemheader = NULL;
             }
 
-            something_with_generating_object(self, prop, item, 0, (WeaponObjRecord *)helddst, (ItemModelFileRecord *)pitemheader);
+            something_with_generating_object(self, prop, item, 0, helddst_ptr, (ItemModelFileRecord *)pitemheader);
         }
 
         chrlvMergeKneelToStand(self, 0.0f);
@@ -1152,7 +1153,7 @@ void bondviewSetCameraMode(s32 arg0)
             solo_char_load();
 
             // HACK: ptr_animation_table->data regalloc is backwards
-            sp38 = (struct ModelAnimation *)((s32)stage_intro_anim_table[g_IntroAnimationIndex].anonymous_0 + (s32)&ptr_animation_table->data);
+            sp38 = (struct ModelAnimation *)(&ptr_animation_table->data[(s32)stage_intro_anim_table[g_IntroAnimationIndex].anonymous_0]);
             sp78 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_2;
             ftemp_1 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_1;
             ftemp_3 = stage_intro_anim_table[g_IntroAnimationIndex].anonymous_3;
@@ -1572,7 +1573,6 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
 
         base = swirl;
         scale = base->scale.fval;
-        base = (void *)(index << 5);
 
         coord3dCubicSplineInterp((coord3d *) &pointbuf[0], (coord3d *) &pointbuf[3], (coord3d *) &pointbuf[6], (coord3d *) &pointbuf[9], frac, scale, pos);
 
@@ -1584,7 +1584,7 @@ void bondviewCalcIntroSwirlCamera(s32 index, f32 time, coord3d *pos, coord3d *lo
         lookat->y = g_CurrentPlayer->field_3C8;
         lookat->z = g_CurrentPlayer->field_3CC;
 
-        swirl = (void *)(((u32) g_IntroSwirl) + (u32) base);
+        swirl = (struct SetupIntroSwirl *)(((u8 *) g_IntroSwirl) + (index << 5));
 
         if (!(swirl->bitflags & 4))
         {
@@ -6030,7 +6030,7 @@ void bondviewMoveAnimationTick(f32 speed, f32 speedforwards, f32 speedsideways)
             // HACK: ptr_animation_table dereference addition is backwards.
             // this should be:
             // ptr_animation_table->data[g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)]]
-            bheadStartDeathAnimation((struct ModelAnimation *) ((s32)g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)] + (s32)&ptr_animation_table->data[0]), randomGetNext() & 1, 0.0f, 1.0f);
+            bheadStartDeathAnimation((struct ModelAnimation *) (&ptr_animation_table->data[g_bondviewBondDeathAnimations[((u32) randomGetNext() % (u32) g_bondviewBondDeathAnimationsCount)]]), randomGetNext() & 1, 0.0f, 1.0f);
             portDeathAnimDbg(get_cur_playernum(), "bhead", g_CurrentPlayer->model.anim, g_CurrentPlayer->model.gunhand != 0);
             g_CurrentPlayer->startnewbonddie = FALSE;
         }
@@ -13256,11 +13256,11 @@ Gfx *bondviewRenderGaugeBars(Gfx *gdl)
 
     //Set up armor bars.
     hudMakeDamageSegments(&g_CurrentPlayer->armor_display_values[0].items[0], 0x2e, 1, g_CurrentPlayer->apparentarmour);
-    buildGaugeBarDL((Gfx *)&g_CurrentPlayer->watch_body_armor_bar_gdl, OS_PHYSICAL_TO_K0(&g_CurrentPlayer->armor_display_values[0].items[0]), 0x2e);
+    buildGaugeBarDL((Gfx *)&g_CurrentPlayer->watch_body_armor_bar_gdl, (uintptr_t)OS_PHYSICAL_TO_K0(&g_CurrentPlayer->armor_display_values[0].items[0]), 0x2e);
 
     // Set up health bars.
     hudMakeDamageSegments(&g_CurrentPlayer->health_display_values[0].items[0], 0x2e, -1, g_CurrentPlayer->apparenthealth);
-    buildGaugeBarDL((Gfx *)&g_CurrentPlayer->watch_health_bar_gdl, OS_PHYSICAL_TO_K0(&g_CurrentPlayer->health_display_values[0].items[0]), 0x2e);
+    buildGaugeBarDL((Gfx *)&g_CurrentPlayer->watch_health_bar_gdl, (uintptr_t)OS_PHYSICAL_TO_K0(&g_CurrentPlayer->health_display_values[0].items[0]), 0x2e);
 
     // Create an orthographic render state for the gauge.
     lookatmtx = dynAllocateMatrix();
@@ -13673,7 +13673,7 @@ s32 portCoopLegBase(Model *model, struct PortCoopLegPose *pose)
     {
         if (g_playerPointers[i]->bodyModel == model)
         {
-            ModelAnimation *w = (ModelAnimation *) (PTR_ANIM_bond_watch + (s32) ptr_animation_table);
+            ModelAnimation *w = (ModelAnimation *) ((u8 *) ptr_animation_table + PTR_ANIM_bond_watch);
 
             if (!portCoopWatchPosed(i) || s_CoopLegAnim[i] == NULL || s_CoopLegAnim[i] == w)
             {
@@ -13710,11 +13710,11 @@ s32 portCoopLegBase(Model *model, struct PortCoopLegPose *pose)
 
 static s32 portCoopWatchPosed(s32 index)
 {
-    const s32 watchanim = PTR_ANIM_bond_watch + (s32) ptr_animation_table;
+    const uintptr_t watchanim = (uintptr_t) ((u8 *) ptr_animation_table + PTR_ANIM_bond_watch);
     Model *model = g_playerPointers[index]->bodyModel;
 
-    return g_playerPointers[index]->players_cur_animation == watchanim
-        || (model != NULL && (s32) model->anim2 == watchanim);
+    return (uintptr_t) (u32) g_playerPointers[index]->players_cur_animation == watchanim
+        || (model != NULL && (uintptr_t) model->anim2 == watchanim);
 }
 
 /** model.c sub_GAME_7F06D490, wherever a root is placed: a Co-Op body in the
@@ -13796,7 +13796,7 @@ void mp_respawn_handler(void)
 {
     coord3d start_pos = ZeroCoordSpawnPos;
     f32 start_look_angle;
-    s32 start_stan;
+    StandTile *start_stan;
     s32 pad;
     f32 stan_height;
     s32 var_v0;
@@ -13847,22 +13847,11 @@ void mp_respawn_handler(void)
 
     if (portCoopActive())
     {   /* Co-Op: back at the mission start, spread as there */
-        /* start_stan is the decomp's s32: passing (StandTile **) &start_stan
-         * made a 64-bit build read 4 bytes of stack beside it as the pointer's
-         * upper half - a client respawn crashed in stanGetPositionYValue
-         * reading 0xffff... (Murk's log 2026-11-02). Round-trip through a real
-         * pointer (setup tiles live in the arena below 4 GB). */
-        StandTile *stan = (StandTile *) (uintptr_t) (u32) start_stan;
-
-        portCoopRespawnAtStart(&start_pos, &stan, var_v1);
-        start_stan = (s32) (uintptr_t) stan;
+        portCoopRespawnAtStart(&start_pos, &start_stan, var_v1);
     }
     else
     {   /* 8 seats online, a pad short: beside a pad someone stands on (bondview_r.c) */
-        StandTile *stan = (StandTile *) (uintptr_t) (u32) start_stan;
-
-        portMpSpawnShare(&start_pos, &stan, var_v1);
-        start_stan = (s32) (uintptr_t) stan;
+        portMpSpawnShare(&start_pos, &start_stan, var_v1);
     }
 
     stan_height = bondviewYPositionRelated(start_stan, start_pos.x, start_pos.z);
@@ -13908,7 +13897,7 @@ void mp_respawn_handler(void)
         fprintf(stderr,
                 "ge: mp spawn p%d pad=%d (%s) stanroom=%d pos=(%.0f %.0f %.0f)\n",
                 get_cur_playernum(), var_v1, g_Startpad[var_v1]->plink,
-                (start_stan != 0) ? getTileRoom((StandTile *) start_stan) : -1,
+                (start_stan != NULL) ? getTileRoom(start_stan) : -1,
                 start_pos.f[0], start_pos.f[1], start_pos.f[2]);
         fflush(stderr);
     }
@@ -13941,7 +13930,7 @@ void mp_respawn_handler(void)
             switch (INTRO_TYPE(intro_record))
             {
                 case 0: // INTROTYPE_SPAWN
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSpawn));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroSpawn));
                     break;
                 case 1: // INTROTYPE_ITEM
                     if (check_ramrom_flags() == ((struct SetupIntroAmmo*)intro_record)->is_demo_playback) {
@@ -13951,42 +13940,34 @@ void mp_respawn_handler(void)
                             bondinvAddInvItem(((struct SetupIntroItem*)intro_record)->item_right);
                         }
                     }
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroItem));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroItem));
                     break;
                 case 2: // INTROTYPE_AMMO
                     if (check_ramrom_flags() == ((struct SetupIntroAmmo*)intro_record)->is_demo_playback) {
                         give_cur_player_ammo(((struct SetupIntroAmmo*)intro_record)->ammo_type, ((struct SetupIntroAmmo*)intro_record)->ammo_amount);
                     }
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAmmo));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroAmmo));
                     break;
                 case 3: // INTROTYPE_SWIRL
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSwirl));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroSwirl));
                     break;
                 case 4: // INTROTYPE_ANIM
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAnim));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroAnim));
                     break;
                 case 5: // INTROTYPE_CUFF
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCuff));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroCuff));
                     break;
                 case 6: // INTROTYPE_CAMERA
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCamera));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroCamera));
                     break;
-                /* Rare stepped these one word, which never mattered: an MP
-                 * setup has neither. A Co-Op respawn walks the SOLO setup,
-                 * and most have a WatchTime: one word in, the walk read the
-                 * hours as a type, lost the start weapon and ammo, and could
-                 * run past the end into object records the game writes prop
-                 * pointers into - an AMMO "type" of 0x120565EC crashed
-                 * give_cur_player_ammo (Brandon's Mod Bunker, 4P, 2026-10-31).
-                 * Sized as the mission start walks them (bondview_r.c). */
                 case 7: // INTROTYPE_WATCH
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroWatch));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroWatch));
                     break;
                 case 8: // INTROTYPE_CREDITS
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCredits));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroCredits));
                     break;
                 default:
-                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroEmpty));
+                    intro_record = (struct SetupIntroEmpty*)((u8 *)intro_record + sizeof(struct SetupIntroEmpty));
                     break;
             }
     #ifdef DEBUG
@@ -15361,7 +15342,7 @@ void hudmsgsSetOff(s32 flags)
 
 
 #ifdef VERSION_US
-void setFontTables(s32 arg0, s32 arg1)
+void setFontTables(struct fontchar *arg0, struct font *arg1)
 {
     copy_2ndfonttable = arg0;
     copy_1stfonttable = arg1;
@@ -16336,7 +16317,7 @@ s32 playerTick(PropRecord *prop)
             {
                 cur = ppointers[index]->players_cur_animation;
  
-                if (cur == (g_bondviewBondDeathAnimations[i] + ((s32) ptr_animation_table)))
+                if ((uintptr_t)(u32)cur == ((uintptr_t)ptr_animation_table + (u32)g_bondviewBondDeathAnimations[i]))
                 {
                     found = 1;
                 }
@@ -16349,7 +16330,7 @@ s32 playerTick(PropRecord *prop)
             }
             else
             {
-                anim = g_bondviewBondDeathAnimations[randomGetNext() % g_bondviewBondDeathAnimationsCount] + ((s32) ptr_animation_table);
+                anim = (s32)((uintptr_t)ptr_animation_table + (u32)g_bondviewBondDeathAnimations[randomGetNext() % g_bondviewBondDeathAnimationsCount]);
                 portDeathAnimDbg(index, "body", (const void *) (uintptr_t) (u32) anim, 0);
                 angle = 0.5f;
             }
@@ -16399,13 +16380,13 @@ s32 playerTick(PropRecord *prop)
                 fa = &firing_animation_groups[g][(playerGetCrouchPos(index) <= 1) ? 5 : 0];
                 if (fa->anim != 0)
                 {
-                    s_CoopLegIdle[index] = (ModelAnimation *) (fa->anim + (s32) ptr_animation_table);
+                    s_CoopLegIdle[index] = (ModelAnimation *) ((u8 *) ptr_animation_table + fa->anim);
                 }
                 else if (fa->pointer != NULL)
                 {   /* the gun groups keep it in the firing table's first field,
                      * as join_768 reads it (Murk: walking, the legs never
                      * straightened - this was NULL for anyone holding a gun) */
-                    s_CoopLegIdle[index] = (ModelAnimation *) *((s32 *) fa->pointer);
+                    s_CoopLegIdle[index] = ((struct weapon_firing_animation_table *) fa->pointer)->anim.anim;
                 }
                 else
                 {
@@ -16433,7 +16414,7 @@ s32 playerTick(PropRecord *prop)
                     ppointers[index]->field_1280 = 0.0f;
                 }
             }
-            anim = PTR_ANIM_bond_watch + (s32) ptr_animation_table;
+            anim = (s32)((uintptr_t)ptr_animation_table + PTR_ANIM_bond_watch);
             angle = 0.0f;
             cur = ppointers[index]->players_cur_animation;
             local8c = 0.0f;
@@ -16613,7 +16594,7 @@ lean_return_to_centre:
  
             if (fa->anim != 0)
             {
-                anim = fa->anim + (s32) ptr_animation_table;
+                anim = (s32)((uintptr_t)ptr_animation_table + (u32)fa->anim);
             }
  
             angle *= fa->x;
@@ -16655,12 +16636,12 @@ join_768:
             /* CO-OP WATCH ARM: the wrist comes up in ~13 ticks; waiting out an
              * idle loop's blend (up to 16) would skip the raise, so it cuts in
              * at once with a short blend of its own */
-            const s32 coopwatch = portModernWatchActive() && anim == PTR_ANIM_bond_watch + (s32) ptr_animation_table;
+            const s32 coopwatch = portModernWatchActive() && (uintptr_t)(u32)anim == ((uintptr_t)ptr_animation_table + PTR_ANIM_bond_watch);
 
             if (ppointers[index]->bodyModel->anim2 == NULL || coopwatch)
             {
                 startframe = (0.0f <= frame) ? (frame) : (0.0f);
-                modelSetAnimation(ppointers[index]->bodyModel, (ModelAnimation *) anim, 0, startframe, angle, coopwatch ? 6.0f : 16.0f);
+                modelSetAnimation(ppointers[index]->bodyModel, (ModelAnimation *)(uintptr_t)(u32)anim, 0, startframe, angle, coopwatch ? 6.0f : 16.0f);
                 ppointers[index]->players_cur_animation = anim;
                 if (ppointers[index]->bonddead)
                 {   /* GE_DEATHDBG: the fall the body plays */
@@ -16693,7 +16674,7 @@ join_768:
         }
  
         if (portModernWatchActive() && g_portCoopWatchArm[index] > 0.0f
-            && cur == PTR_ANIM_bond_watch + (s32) ptr_animation_table)
+            && (uintptr_t)(u32)cur == ((uintptr_t)ptr_animation_table + PTR_ANIM_bond_watch))
         {   /* up with the menu, back down (reversed) as it closes */
             modelSetAnimFrame(ppointers[index]->bodyModel, g_portCoopWatchArm[index]);
         }
@@ -16933,7 +16914,7 @@ void sub_GAME_7F08BEEC(Mtxf *matrices, s32 count)
 
     for (i = 0, j = 0; i < count; i++, j += sizeof(Mtxf))
     {
-        matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), (Mtxf *)((u32)matrices + j), &sp40);
+        matrix_4x4_multiply_homogeneous(currentPlayerGetViewToWorldMtxf(), (Mtxf *)((u8 *)matrices + j), &sp40);
 
         sp40.m[3][0] -= g_CurrentPlayer->current_model_pos.f[0];
         sp40.m[3][1] -= g_CurrentPlayer->current_model_pos.f[1];

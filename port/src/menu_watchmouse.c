@@ -1127,8 +1127,11 @@ Gfx *portWatchMouseDraw(Gfx *gdl)
         halfedxy[0] = crosshairimage->width * 0.25f;
         halfedxy[1] = crosshairimage->height * 0.25f;
         /* CROSSHAIR COLOUR (midas.ini crosshair_color): same sprite, same setting */
-        portDisplayCrosshairImage(&gdl, xypos, halfedxy, crosshairimage->width, crosshairimage->height,
-                                  220, (crosshairimage->level > 0));
+        {
+            extern void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidth, s32 theight, s32 arg5, s32 hasmips);
+            portDisplayCrosshairImage(&gdl, xypos, halfedxy, crosshairimage->width, crosshairimage->height,
+                                      220, (crosshairimage->level > 0));
+        }
     }
     return gdl;
 }

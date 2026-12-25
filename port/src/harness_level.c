@@ -3,6 +3,7 @@
 
 #include <ultra64.h>
 #include "port_util.h" /* portEnv*: cached environment switches */
+#include <string.h>
 #include <math.h>
 #include <os_extension.h>
 #include <PR/libaudio.h>

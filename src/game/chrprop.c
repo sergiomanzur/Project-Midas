@@ -1,5 +1,6 @@
 #include <ultra64.h>
 #include "port_util.h" /* portEnv*: cached environment switches */
+#include <stdio.h>
 #include <assert.h>
 #include <bondgame.h>
 #include <bondtypes.h>

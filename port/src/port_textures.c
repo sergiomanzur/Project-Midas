@@ -1485,10 +1485,16 @@ sImageTableEntry *portTexCharPicture(const char *name, s32 hd, s32 *n)
     const u32 tilebytes = PORT_TEX_HEADER + PORT_CHARPIC_TILE * PORT_CHARPIC_TILE;
 
     hd = (hd != 0);
-    if (name == NULL || name[0] == '\0' || name[0] == '.' || strlen(name) >= sizeof(sCharPic[0].name)
-        || strpbrk(name, "/\\:") != NULL)
+    if (name == NULL || name[0] == '\0' || name[0] == '.' || strlen(name) >= sizeof(sCharPic[0].name))
     {   /* a name from a cart's text: never a path */
         return NULL;
+    }
+    for (k = 0; name[k] != '\0'; k++)
+    {
+        if (name[k] == '/' || name[k] == '\\' || name[k] == ':')
+        {
+            return NULL;
+        }
     }
     for (k = 0; k < sCharPicCount; k++)
     {

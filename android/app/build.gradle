@@ -63,10 +63,13 @@ android {
         applicationId "org.midas.android"
         minSdk 26
         targetSdk 34
-        // 9: upstream Project Midas 1.1.0 parity (SDL3 3.4.18, Co-Op, KOTH/CTF/
-        // Swop'n'Pop/Mirrored MP, 16 KB page aligned 64-bit, Simulants, 3rd-person).
-        versionCode 9
-        versionName "1.2.0-android"
+        // 10: v1.2.1 stability release — eliminates all ARM64 PIC pointer truncations
+        // (chraction, gunfire HUD/melee, menus/fonts, Co-Op, models, audio), fixes
+        // Clang -fdata-sections oddtextures stage-reload corruption, resets solo
+        // third-person body state on stage transitions, and fixes 120 Hz Android
+        // background/resume EGL_BAD_SURFACE black screen.
+        versionCode 10
+        versionName "1.2.1-android"
 
         // SDL3 and the game are both built for the selected ABI(s) by the root
         // CMake project. The default is universal: both ABIs in one APK.

@@ -107,7 +107,7 @@ s32 portObjProjAudit(const char *where, s32 repair)
 
 void cleanupObjects(s32 stage)
 {
-    u32 *obj = (u32)g_CurrentSetup.propDefs;
+    u32 *obj = (u32 *)g_CurrentSetup.propDefs;
     portObjProjAudit("unload", 1);
 
     if (obj)

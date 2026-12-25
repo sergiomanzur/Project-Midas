@@ -233,7 +233,7 @@ Gfx *sub_GAME_7F007F30(Gfx *gdl, s32 count, Mtxf *matrix)
             if (gunbarrelTimer == BOND_EYE_ANIM_START)
             {
                 // Terrible memory read that might just freeze the game. Fixed so it wouldn't happen anymore.
-                modelSetAnimation(chrModelInstance, (struct ModelAnimation *) (PTR_ANIM_bond_eye_fire + (s32) &ptr_animation_table->data), 0, 2.0f, 0.910000026f, 16.0f);
+                modelSetAnimation(chrModelInstance, (struct ModelAnimation *) (&ptr_animation_table->data[PTR_ANIM_bond_eye_fire]), 0, 2.0f, 0.910000026f, 16.0f);
             }
 
             if (gunbarrelTimer == BOND_EYE_ANIM_SPEEDUP)
@@ -410,7 +410,7 @@ void setupRarewareLogoData(s32 address, s32 size) {
     D_8002A89C = -40.0f;
     intro_eye_counter = 0;
     virtualaddress = address;
-    romCopy(virtualaddress, &_rarewarelogoSegmentRomStart, ALIGN64_V2((u32)&_rarewarelogoSegmentEnd - (u32)&_rarewarelogoSegmentStart));
+    romCopy((void *)(uintptr_t)(u32)virtualaddress, &_rarewarelogoSegmentRomStart, ALIGN64_V2((u32)((uintptr_t)&_rarewarelogoSegmentEnd - (uintptr_t)&_rarewarelogoSegmentStart)));
 
     { /* the logo data is typed host references throughout (the segment
        * copy above is vestigial); only its RGBA16 texel blobs need the
@@ -491,7 +491,7 @@ void sub_GAME_7F008DE4(u8 **addr, s32 *size) {
          * romdataSegsLocate), so bound both ends here: the copy must fit what
          * is left of the caller's buffer, the w*h pixels the 0x40400 decode
          * buffer. Stock (440x299, 0x1A580) passes both by a wide margin. */
-        u32 len = ALIGN64_V2(((u32)&unknown2_end - (u32)&unknown2));
+        u32 len = ALIGN64_V2((u32)((uintptr_t)&unknown2_end - (uintptr_t)&unknown2));
         u32 pixels = (u32)((port_unknown2[0] << 8) | port_unknown2[1]) * (u32)((port_unknown2[2] << 8) | port_unknown2[3]);
 
         if (pixels == 0 || pixels > 0x40400)
@@ -635,7 +635,7 @@ void initializeGunBarrelIntro(u8 *gfxBuffer, s32 bufferSize)
     modelSetAnimPlaySpeed(chrModelInstance, S_7F008E80_ANIM_SPEED, 0.0f);
 #undef S_7F008E80_ANIM_SPEED
     
-    animation = (struct ModelAnimation*)((s32)ptr_animation_table + PTR_ANIM_bond_eye_walk);
+    animation = (struct ModelAnimation*)((u8 *)ptr_animation_table + PTR_ANIM_bond_eye_walk);
     startframe = animation->unk04 - 0x44;
     while (startframe < 0) // Very dangerous, can cause infinite loops
     {

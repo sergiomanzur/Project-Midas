@@ -4,7 +4,16 @@
 
 This is a video game about Jimothy's presumed-dead best friend Jarvis turns out to be alive, and in possession of a space laser he intends to point at a city - so Jimothy goes to the Cuban jungle and drops Jarvis off a satellite dish.
 
-Project Midas is a work-in-progress PC port of GE, built from the N64 decompilation. It runs on Windows and Linux and reads its game data from your own copy of the US cart.
+Project Midas is a work-in-progress port of GE, built from the N64 decompilation. This fork runs on **Windows (x64)**, **Linux (x64)**, and **Android (`arm64-v8a` + `armeabi-v7a` Universal APK)** with **1:1 PC & Android feature parity**, reading its game data from your own copy of the US cart.
+
+### Fork Highlights (1:1 PC & Android Parity)
+
+- **Upstream Project Midas 1.1.0**: 64-bit engine on SDL3 3.4.18, 2–4 player Co-Op campaign, King of the Hill, Pad Intentions, Capture the Flag, Swop'n'Pop, 4-team modes, Mirrored arenas, HD Font, gyro aiming, rumble, and `Data/Saves/midas.sav` migration.
+- **Simulants (Multiplayer Bots)**: Configurable AI bots (`mp_bots`, `mp_bot_difficulty`) across multiplayer arenas and modes on both PC and Android.
+- **Third-Person Camera**: Play Solo and Multiplayer in Close, Shoulder, or Far third-person camera views (`camera_view`) on both PC and Android.
+- **Universal Android Port**: Single APK bundling `arm64-v8a` (16 KB ELF page-aligned for Android 15+) and `armeabi-v7a`, GLES 3.0 renderer, AAudio, physical controller + customizable virtual touch overlay (toggle with **Ctrl+Shift+T** or a **three-finger tap**), and full 120 Hz pause/resume support.
+
+See [CHANGELOG.md](CHANGELOG.md) for full release notes and [android/README.md](android/README.md) for Android build and architecture details.
 
 ## AI Disclaimer
 
@@ -12,8 +21,16 @@ Claude was used in the making of this project. If you don't agree with this, ple
 
 ## Playing
 
+### Windows & Linux
+
 1. Put your GE (USA) cart image in the `Data` folder next to the executable. See `Data/README.txt` for the accepted formats and other ways to point the game at it.
 2. Run `ProjectMidas.exe` (Windows) or `ProjectMidas` (Linux).
+
+### Android
+
+1. Install the Universal APK (`ProjectMidas-v*-android-universal.apk` — supports both `arm64-v8a` and `armeabi-v7a`, upgrading directly over prior versions without uninstalling).
+2. Launch **Project Midas** and select your GoldenEye 007 (USA) ROM (`.z64`, `.v64`, or `.n64`) when prompted.
+3. Play with a Bluetooth/USB/built-in handheld controller (e.g., Retroid Pocket) or the on-screen touch controls. Hide or show the touch overlay anytime with a **three-finger tap** or **Ctrl+Shift+T**.
 
 Files next to the executable:
 
