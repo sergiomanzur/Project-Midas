@@ -1,5 +1,27 @@
 #include <ultra64.h>
-#include "bondwalk2.h"
+#include "port_game.h"
+
+/* CROSSHAIR PRECISION (murkantor/Project-Midas#7): set by gunfire.c around the
+ * aim sight. The texrect's 10.2 corners are sent with their dropped fractions
+ * (G_NOOP tag 0x59, gfx_pc.cpp), so the sight moves by display pixel rather
+ * than by quarter native pixel, and its far edges are not rounded up to a
+ * whole native pixel. Drawing only: the aim maths already runs in floats. */
+s32 g_portRectPrecise;
+
+static u32 portRectFrac6(f32 q, s32 iq)
+{
+    s32 v = (s32) ((q - (f32) iq) * 64.0f + 0.5f);
+
+    return (u32) ((v < 0) ? 0 : (v > 63) ? 63 : v);
+}
+
+/** The tag for the next rect: each corner's U10.2 value q and the integer it was sent as. */
+Gfx *portRectPreciseTag(Gfx *gdl, f32 ulx, f32 uly, f32 lrx, f32 lry, s32 iulx, s32 iuly, s32 ilrx, s32 ilry)
+{
+    gDPNoOpTag(gdl++, 0x59000000u | (portRectFrac6(ulx, iulx) << 18) | (portRectFrac6(uly, iuly) << 12)
+                      | (portRectFrac6(lrx, ilrx) << 6) | portRectFrac6(lry, ilry));
+    return gdl;
+}
 
 /**
  * Draws a textured rectangle on the screen.
@@ -85,10 +107,6 @@ void draw_textured_rectangle(Gfx **gdlptr, f32 *position, f32 *size, s32 width, 
             // Flip texture horizontally if needed
             if (flipX)
             {
-#ifdef TARGET_N64
-                dsdx = 0x10000 - dsdx;
-                s = ((width - 1) << 5) - s;
-#else
                 /* PORT: start the flip at the full dim<<5 rather than
                  * (dim-1)<<5, so under the port's bilinear sampling the
                  * coordinate runs dim..0 and every row lands on a texel centre.
@@ -96,21 +114,23 @@ void draw_textured_rectangle(Gfx **gdlptr, f32 *position, f32 *size, s32 width, 
                  * (the mine icon drew one pixel too long). */
                 dsdx = 0x10000 - dsdx;
                 s = (width << 5) - s;
-#endif
             }
 
             // Flip texture vertically if needed
             if (flipY)
             {
-#ifdef TARGET_N64
-                dtdy = 0x10000 - dtdy;
-                t = ((height - 1) << 5) - t;
-#else
                 dtdy = 0x10000 - dtdy;
                 t = (height << 5) - t;   /* see flipX note */
-#endif
             }
 
+            if (g_portRectPrecise)
+            {   /* a clipped edge (xl or yl forced to 0 above) keeps no fraction */
+                gdl = portRectPreciseTag(gdl,
+                                         (xl == 0) ? 0.0f : (position[0] - size[0]) * 4.0f,
+                                         (yl == 0) ? 0.0f : (position[1] - size[1]) * 4.0f,
+                                         (position[0] + size[0]) * 4.0f, (position[1] + size[1]) * 4.0f,
+                                         xl, yl, xh, yh);
+            }
             // Draw the textured rectangle with optional flipping
             if (flipXY)
             {
@@ -149,7 +169,6 @@ void draw_textured_rectangle(Gfx **gdlptr, f32 *position, f32 *size, s32 width, 
  * @param mipmapped_texture  Mipmapped rendering mode flag.
  * @param highlight_mode     Highlight rendering mode flag.
  */
-#ifndef TARGET_N64
 /**
  * CROSSHAIR COLOUR (midas.ini [display] crosshair_color). This is the one place
  * the crosshair sprite is drawn for all three users: the aim sight (gunfire.c),
@@ -171,8 +190,6 @@ void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidt
     { /* GE_XHAIRDBG: checks whether a blurry crosshair is really this sprite by
        * printing whenever the mip flag (which picks the TRILERP combiner) or
        * the size changes. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static s32 dbg = -1;
         static s32 lastmip = -1;
         static s32 lastw = -1;
@@ -190,8 +207,6 @@ void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidt
                    (int) mipmapped_texture, (int) size[0], (int) size[1], (unsigned) alpha);
         }
     }
-    extern s32 portCrosshairColor(void); /* video.c; weak -1 headless */
-    extern s32 portTexCrosshairTinted(void); /* port_textures.c */
     s32 c = portCrosshairColor();
 
     /* port_textures.c recolours the sprite's texels (colour times the red part,
@@ -200,6 +215,7 @@ void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidt
      * could not be tinted. */
     if (c < 0 || portTexCrosshairTinted())
     {
+        extern void display_image_at_position(Gfx **gdlptr, f32 *position, f32 *size, s32 twidth, u32 theight, u32 flipXY, u32 flipX, u32 flipY, u32 r, u32 g, u32 b, u32 alpha, u32 mipmapped_texture, u32 highlight_mode);
         display_image_at_position(gdlptr, position, size, twidth, theight, 0, 0, 1,
                                   0xFF, 0xFF, 0xFF, alpha, mipmapped_texture, 0);
         return;
@@ -216,7 +232,6 @@ void portDisplayCrosshairImage(Gfx **gdlptr, f32 *position, f32 *size, s32 twidt
         draw_textured_rectangle(gdlptr, position, size, twidth, theight, 0, 0, 1);
     }
 }
-#endif
 
 void display_image_at_position(Gfx **gdlptr, f32 *position, f32 *size, s32 twidth, u32 theight, u32 flipXY, u32 flipX, u32 flipY, u32 r, u32 g, u32 b, u32 alpha, u32 mipmapped_texture, u32 highlight_mode)
 {

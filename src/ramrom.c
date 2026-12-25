@@ -31,7 +31,11 @@ void romCreateMesgQueue(void)
 void doRomCopy(void *target, void *source, u32 size)
 {
     osInvalDCache(target, size);
+#ifndef TARGET_N64
+    osPiStartDma(&memoryMesgMB, OS_MESG_PRI_NORMAL, OS_READ, (uintptr_t)source, target, size, &memoryMesgQueue);
+#else
     osPiStartDma(&memoryMesgMB, OS_MESG_PRI_NORMAL, OS_READ, source, target, size, &memoryMesgQueue);
+#endif
 }
 
 /**
@@ -62,21 +66,35 @@ void romCopy(void *target, void *source, u32 size)
  * romCopyAligned
  * aligns data, does a romCopy(), then returns aligned pointer to target
  */
+#ifndef TARGET_N64
 void *romCopyAligned(void *target, void *source, s32 length)
 {
-    uintptr_t target_aligned;
     uintptr_t source_aligned;
     uintptr_t source_offset;
+    uintptr_t target_aligned;
 
-    /* PORT: host pointers are 64-bit; the s32 casts here truncated them and
-     * the DMA copied to/from a sign-extended address (demo replay crash). */
-    source_aligned = (uintptr_t) source & ~(uintptr_t) 1;
-    source_offset = (uintptr_t) source - source_aligned;
-    target_aligned = ((uintptr_t) target + 15) & ~(uintptr_t) 15;
-    romCopy((void *) target_aligned, (void *) source_aligned,
-            ALIGN16_a((s32) source_offset + length));
-    return (void *) (target_aligned + source_offset);
+    source_aligned = (uintptr_t)source & ~(uintptr_t)1u;
+    source_offset = (uintptr_t)source - source_aligned;
+    target_aligned = ((uintptr_t)target + 15u) & ~(uintptr_t)15u;
+    romCopy((void *)target_aligned, (void *)source_aligned, ALIGN16_a((s32)source_offset + length));
+    return (void *)(target_aligned + source_offset);
 }
+#else
+s32 romCopyAligned(void *target, void *source, s32 length)
+{
+    s32 target_offset;
+    s32 *target_aligned;
+    s32 *source_aligned;
+    s32 *source_offset;
+
+    source_aligned = align_addr_even((s32)source);
+    source_offset = (s32)source - (s32)source_aligned;
+    target_aligned = ALIGN16_a((s32)target);
+    target_offset = source_offset;
+    romCopy(target_aligned, source_aligned, ALIGN16_a((s32)source_offset + length));
+    return ((s32)target_aligned + target_offset);
+}
+#endif
 
 /**
  * 68A8	70005CA8
@@ -86,7 +104,11 @@ void *romCopyAligned(void *target, void *source, s32 length)
 void doRomWrite(void *source, void *target, u32 size)
 {
     osWritebackDCache(source, size);
+#ifndef TARGET_N64
+    osPiStartDma(&memoryMesgMB, OS_MESG_PRI_NORMAL, OS_WRITE, (uintptr_t)target, source, size, &memoryMesgQueue);
+#else
     osPiStartDma(&memoryMesgMB, OS_MESG_PRI_NORMAL, OS_WRITE, target, source, size, &memoryMesgQueue);
+#endif
 }
 
 /**

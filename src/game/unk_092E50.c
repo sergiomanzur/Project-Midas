@@ -167,6 +167,7 @@ struct hand g_DefaultHandStateTemplate = {
     { { {0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0} } }, /* throw_item_pos_related_prev */
     { {0,0,0} }, /* field_B58 */
     0, /* field_B64 */
+#ifdef TARGET_N64
     0, /* field_B68 */
     0, /* field_B6C */
     0, /* field_B70 */
@@ -207,6 +208,10 @@ struct hand g_DefaultHandStateTemplate = {
     0, /* field_BFC */
     0, /* field_C00 */
     0, /* field_C04 */
+#else
+    { 0 }, /* handmodel */
+    { 0 }, /* modeldatas */
+#endif
     0, /* volley */
     { {0,0,0} }, /* item_related */
 };

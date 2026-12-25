@@ -1,4 +1,5 @@
-﻿#include <ultra64.h>
+#include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <PR/gbi.h>
 #include <bondgame.h>
 #include <bondconstants.h>
@@ -32,26 +33,28 @@
 #include "mpbots.h"
 #include "front.h"
 #endif
-#ifndef TARGET_N64
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bgfog.h"
+#include "vtxstore.h"
 #include <stdio.h> /* GE_INTRODBG diag in chrRenderProp */
-#endif
+#include <stdlib.h> /* getenv - GE_HEADPOOL; realloc - the Co-Op target table */
+#include <string.h>   /* strlen - portChrIdDerive's name pairing */
+#include "romdata.h"  /* romdataFile - portChrFileSize */
 #include "propobj.h"
 #include "stan.h"
 #include "model.h"
 #include "tex.h"
+#include "port_game.h"
+#include "game_internal.h"
 
-#ifndef TARGET_N64
 /* Sub-field smoothing (frametiming.c): chr animation advances by the TRUE
  * fractional delta instead of whole fields, so guards no longer step on
  * the uneven 60-in-144 field pattern. Identical whenever the delta is a
  * whole number (tickhz=60, demo playback). */
 #include "frametiming.h"
+#include "cartconst.h" /* CART_K: the head-hat bounds this cart's chrTick holds */
 typedef f32 chranimticks_t;
 #define chrModelTickAnim(m, t, u) modelTickAnimF(m, t, u)
-#else
-typedef s32 chranimticks_t;
-#define chrModelTickAnim(m, t, u) modelTickAnim(m, t, u)
-#endif
 
 #ifdef VERSION_EU
 #define GROUND_SMOOTH_FACTOR 0.118799984f /* 0x3DF34D68 (PAL-scaled 0.1) */
@@ -61,15 +64,12 @@ typedef s32 chranimticks_t;
 #define FALLSPEED_DECAY      0.9f         /* 0x3F666666 */
 #endif
 
-#ifndef TARGET_N64
 /* PORT: validate the hat attach chain before chrTick's hat render walks it,
  * since a garbage attachedto_objinst node crashed MP. Reports the first stray
  * link via the model-audit channel (port/src/model_audit.c) and returns nonzero
  * to skip the hat for this chr. */
 static int portChrHatChainLooksBad(ChrRecord *chr)
 {
-    extern int portPtrLooksBad(const void *);
-    extern void portModelAuditReport(const char *, const void *, const void *, const void *);
     ObjectRecord *hatobj;
     Model *hatmodel;
 
@@ -93,7 +93,6 @@ static int portChrHatChainLooksBad(ChrRecord *chr)
     }
     return 0;
 }
-#endif
 
 // forward declarations
 
@@ -144,11 +143,338 @@ struct ChrHitReaction g_HitReactionTable[] = {
 /* terminator         */ {0xFFFFFFFF               , 0,   0,   0.0,   0,  0,    0.0,  NULL,                 0,  NULL,                  0},
 };
 
+/* addresses from init_guards' stores (7F000E78..E94 on the stock cart); a cart's script reaches the
+ * chr slots through 8002CC64 (Tournament Edition's cloak fades chr n at +n*0x1DC+0xC) */
+//D:8002CC58
 s32 D_8002CC58 = 0; // Set to 0 but otherwise never used.
+//D:8002CC5C
 s32 show_patrols_flag = FALSE;
+//D:8002CC60
 s32 player1_guardID = 5000;
+//D:8002CC64
 ChrRecord *g_ChrSlots = 0;
+//D:8002CC68
 s32 g_NumChrSlots = 0;
+s32 g_PortChrForceSlot = -1;   /* init_GUARDdata_with_set_values takes this slot when it is free (-1: the first free) */
+s32 g_PortChrShadesNext = 0;   /* retrieve_header_for_body_and_head's sunglasses, for the next chr allocated */
+u8 g_PortChrShades[PORT_CHR_SHADES_SLOTS];   /* ... kept per slot (portChrShades) */
+
+/* CO-OP TARGETING (docs/port/coop.md). Every "Bond" an AI command, an aim or
+ * a shot means is getCurrentPlayerProp() - g_CurrentPlayer. So in Co-Op each
+ * chr keeps the PLAYER it is dealing with, and chrTick runs its AI and its
+ * firing with that player made current (set_cur_player), then puts the
+ * viewport's player back. No AI command needs touching.
+ *
+ * Who a chr deals with:
+ * - COMMITTED: a player it saw, heard, or was shot by (chrCoopStimulus, from
+ *   setSeenBondTimeToNow, chrlvSetTargetToPlayer, chrlvAlertGuardToPlayerPosition
+ *   and handles_shot_actors), for 10 s from the latest such moment, while that
+ *   player lives. A shot from another player takes the chr over.
+ * - IDLE: otherwise the next living player in turn, one per AI tick. An idle
+ *   guard's "do I see Bond" therefore looks at every player within a few
+ *   ticks, and so do the hidden chrs that run a level's own scripts ("Bond in
+ *   room", "Bond has item", distance to a pad) - any player can trip them.
+ *
+ * Keyed by the chr's slot in g_ChrSlots, then the level's background script
+ * chrs (g_ActiveChrs, chraction.c chrlvAllChrTick); reset at every stage load. */
+#define COOP_COMMIT_TIME 600   /* 10 s of g_GlobalTimer */
+static s8 *s_CoopTarget;
+static s32 *s_CoopStim;    /* g_GlobalTimer of the latest stimulus, -1 = idle */
+static u8 *s_CoopAiRan;    /* ai() ran since the idle turn last moved */
+static s32 s_CoopCap;
+s32 g_PortCoopRenderPlayer = -1;   /* the viewport's player while a chr ticks as another */
+
+/* Who last used a gadget (defuser, data thief, decoder...) on an object
+ * (gunfire.c). A level script asks "Bond used a gadget on it" and then "does
+ * Bond hold the defuser", so the second test must be about the user: Frigate's
+ * bombs blew up when it asked a teammate. */
+#define COOP_GADGET_MAX 8
+static ObjectRecord *s_CoopGadgetObj[COOP_GADGET_MAX];
+static s8 s_CoopGadgetUser[COOP_GADGET_MAX];
+static s32 s_CoopGadgetNext;
+
+/* chrTick: a player's body in the cutscene camera advances on the frame's
+ * first pass only, as a guard does (GE_COOPBODYTICK=0 = every pass, the old
+ * N-times-as-fast swirl, for an A/B) */
+static s32 portCoopBodyPassOnce(void)
+{
+    static s32 on = -1;
+
+    return portEnvNot0("GE_COOPBODYTICK", &on);
+}
+
+void chrCoopStageReset(void)
+{
+    s32 i;
+
+    for (i = 0; i < s_CoopCap; i++)
+    {
+        s_CoopTarget[i] = -1;
+        s_CoopStim[i] = -1;
+        s_CoopAiRan[i] = 1;
+    }
+    for (i = 0; i < COOP_GADGET_MAX; i++)
+    {
+        s_CoopGadgetObj[i] = NULL;
+    }
+    g_PortCoopRenderPlayer = -1;
+}
+
+/** The current player used a gadget on obj. */
+void chrCoopNoteGadgetUse(ObjectRecord *obj)
+{
+    s32 i;
+
+    for (i = 0; i < COOP_GADGET_MAX; i++)
+    {
+        if (s_CoopGadgetObj[i] == obj)
+        {
+            s_CoopGadgetUser[i] = (s8) get_cur_playernum();
+            return;
+        }
+    }
+    s_CoopGadgetObj[s_CoopGadgetNext] = obj;
+    s_CoopGadgetUser[s_CoopGadgetNext] = (s8) get_cur_playernum();
+    s_CoopGadgetNext = (s_CoopGadgetNext + 1) % COOP_GADGET_MAX;
+}
+
+/** The player who last used a gadget on obj, -1 if none is known. */
+s32 chrCoopGadgetUser(ObjectRecord *obj)
+{
+    s32 i;
+
+    for (i = 0; i < COOP_GADGET_MAX; i++)
+    {
+        if (s_CoopGadgetObj[i] == obj)
+        {
+            return s_CoopGadgetUser[i];
+        }
+    }
+    return -1;
+}
+
+extern ChrRecord *g_ActiveChrs;   /* the level's background script chrs (deb_loadallmodels.c) */
+extern s32 g_ActiveChrsCount;
+
+static s32 chrCoopSlot(ChrRecord *chr)
+{
+    u32 d;
+    s32 slot = -1;
+
+    if (g_ChrSlots == NULL || chr == NULL)
+    {
+        return -1;
+    }
+    d = (u32) ((u8 *) chr - (u8 *) g_ChrSlots);
+    if (d % sizeof(ChrRecord) == 0 && d / sizeof(ChrRecord) < (u32) g_NumChrSlots)
+    {
+        slot = (s32) (d / sizeof(ChrRecord));
+    }
+    else if (g_ActiveChrs != NULL)
+    {   /* a background chr (chrnum 0xFE): a level script's runner (lists with
+         * ID 0x1000 and up, e.g. Dam's bungee exit). Without an entry its
+         * "Bond" was the viewport's player, so a multi-step script ran each
+         * step on whichever player's pass came first. Entries follow the slots. */
+        d = (u32) ((u8 *) chr - (u8 *) g_ActiveChrs);
+        if (d % sizeof(ChrRecord) == 0 && d / sizeof(ChrRecord) < (u32) g_ActiveChrsCount)
+        {
+            slot = g_NumChrSlots + (s32) (d / sizeof(ChrRecord));
+        }
+    }
+    if (slot < 0)
+    {
+        return -1;   /* a player's body */
+    }
+    if (slot >= s_CoopCap)
+    {
+        s32 cap = g_NumChrSlots + g_ActiveChrsCount + 16;
+        s8 *t = (s8 *) realloc(s_CoopTarget, cap * sizeof(s8));
+        s32 *s = (s32 *) realloc(s_CoopStim, cap * sizeof(s32));
+        u8 *r = (u8 *) realloc(s_CoopAiRan, cap * sizeof(u8));
+        s32 i;
+
+        if (t != NULL) s_CoopTarget = t;
+        if (s != NULL) s_CoopStim = s;
+        if (r != NULL) s_CoopAiRan = r;
+        if (t == NULL || s == NULL || r == NULL)
+        {
+            return -1;
+        }
+        for (i = s_CoopCap; i < cap; i++)
+        {
+            s_CoopTarget[i] = -1;
+            s_CoopStim[i] = -1;
+            s_CoopAiRan[i] = 1;
+        }
+        s_CoopCap = cap;
+    }
+    return slot;
+}
+
+s32 chrCoopPlayerAlive(s32 p)   /* also propobj.c (the Co-Op autoguns) */
+{
+    return (p >= 0) && (p < getPlayerCount()) && (g_playerPointers[p] != NULL)
+        && (g_playerPointers[p]->prop != NULL) && !g_playerPointers[p]->bonddead;
+}
+
+/* Who hears a character's lines (text_print_top / text_print_bottom): the
+ * player its script is about, and every player within 20 m of it, the
+ * distance at which Valentin calls a meeting off. A level's own scripts
+ * (background chrs, no body) speak to everyone: objective and alarm news. */
+#define COOP_TALK_RANGE 2000.0f   /* 20 m in world units, as the scripts' decimeters x 10 */
+
+u32 chrCoopTalkAudience(ChrRecord *chr)
+{
+    const s32 n = getPlayerCount();
+    const s32 self = get_cur_playernum();
+    u32 mask;
+    s32 p;
+
+    if (chr == NULL || chr->prop == NULL || chr->prop->type != PROP_TYPE_CHR)
+    {
+        return (1u << n) - 1;
+    }
+    mask = 1u << self;
+    for (p = 0; p < n; p++)
+    {
+        if (p != self && g_playerPointers[p] != NULL && g_playerPointers[p]->prop != NULL)
+        {
+            const f32 dx = g_playerPointers[p]->prop->pos.x - chr->prop->pos.x;
+            const f32 dy = g_playerPointers[p]->prop->pos.y - chr->prop->pos.y;
+            const f32 dz = g_playerPointers[p]->prop->pos.z - chr->prop->pos.z;
+
+            if (dx * dx + dy * dy + dz * dz <= COOP_TALK_RANGE * COOP_TALK_RANGE)
+            {
+                mask |= 1u << p;
+            }
+        }
+    }
+    return mask;
+}
+
+/** chrai.c ai(): this chr's list is running, so its idle turn may move on
+ * next tick - a guard whose AI sleeps every other tick must not keep landing
+ * on the same player. */
+void chrCoopNoteAiRan(ChrRecord *chr)
+{
+    s32 slot;
+
+    if (portCoopActive() && (slot = chrCoopSlot(chr)) >= 0)
+    {
+        s_CoopAiRan[slot] = 1;
+    }
+}
+
+/** A slot taken by a new chr starts with no target (init_GUARDdata_with_set_values). */
+void chrCoopSlotFresh(ChrRecord *chr)
+{
+    s32 slot;
+
+    if ((slot = chrCoopSlot(chr)) >= 0)
+    {
+        s_CoopTarget[slot] = -1;
+        s_CoopStim[slot] = -1;
+        s_CoopAiRan[slot] = 1;
+    }
+}
+
+/** The current player saw, hit or was heard by this chr: commit to them. */
+void chrCoopStimulus(ChrRecord *chr)
+{
+    s32 slot;
+
+    if (!portCoopActive() || (slot = chrCoopSlot(chr)) < 0)
+    {
+        return;
+    }
+    if (s_CoopStim[slot] < 0 || s_CoopTarget[slot] != get_cur_playernum())
+    {   /* GE_COOPDBG=1: each time a chr commits to a player */
+        static s32 dbg = -1;
+
+        portEnvIs1("GE_COOPDBG", &dbg);
+        if (dbg)
+        {
+            printf("ge: coop: t=%d chr %d commits to player %d\n", g_GlobalTimer, (int) chr->chrnum, (int) get_cur_playernum() + 1);
+        }
+    }
+    s_CoopTarget[slot] = (s8) get_cur_playernum();
+    s_CoopStim[slot] = g_GlobalTimer;
+}
+
+/** The player this chr's AI tick will be about, advancing an idle chr's turn
+ * (see above): call once per tick, then chrCoopPeekTarget. */
+s32 chrCoopTargetPlayer(ChrRecord *chr)
+{
+    const s32 n = getPlayerCount();
+    s32 slot;
+    s32 t;
+    s32 k;
+
+    if (!portCoopActive())
+    {
+        return get_cur_playernum();
+    }
+    if (chr->prop != NULL && chr->prop->type == PROP_TYPE_VIEWER)
+    {   /* a player's own body (Bond's exit animation list runs on it): its
+         * "Bond" is that player, never the next in turn; otherwise the fade in
+         * went to the other player and the exit camera stayed black */
+        const s32 own = getPlayerPointerIndex(chr->prop);
+
+        if (own >= 0 && own < n)
+        {
+            return own;
+        }
+    }
+    if ((slot = chrCoopSlot(chr)) < 0)
+    {   /* no table entry: the viewport's player, if anyone is up */
+        for (k = 0; k < n; k++)
+        {
+            if (chrCoopPlayerAlive(k))
+            {
+                return get_cur_playernum();
+            }
+        }
+        return -1;
+    }
+    t = s_CoopTarget[slot];
+    if (chrCoopPlayerAlive(t) && s_CoopStim[slot] >= 0 && g_GlobalTimer - s_CoopStim[slot] < COOP_COMMIT_TIME)
+    {
+        return t;
+    }
+    if (chrCoopPlayerAlive(t) && !s_CoopAiRan[slot])
+    {
+        return t;   /* idle, and its AI has not looked at this one yet */
+    }
+    s_CoopAiRan[slot] = 0;
+    for (k = 1; k <= n; k++)
+    {
+        const s32 c = (t + k + n) % n;
+
+        if (chrCoopPlayerAlive(c))
+        {
+            s_CoopTarget[slot] = (s8) c;
+            s_CoopStim[slot] = -1;
+            return c;
+        }
+    }
+    /* everyone is down at once: -1, and chrTick holds the AI until someone
+     * is back - a level script that saw "Bond is dead" would leave its list
+     * for good, which in Co-Op is only ever a moment */
+    return -1;
+}
+
+/** The same player again without advancing the turn - for the shot that
+ * ends the tick, after the AI may have committed to someone. -1 = none alive. */
+s32 chrCoopPeekTarget(ChrRecord *chr)
+{
+    const s32 slot = chrCoopSlot(chr);
+
+    if (slot >= 0 && chrCoopPlayerAlive(s_CoopTarget[slot]))
+    {
+        return s_CoopTarget[slot];
+    }
+    return chrCoopPlayerAlive(get_cur_playernum()) ? get_cur_playernum() : -1;
+}
 
 ModelRenderData D_8002CC6C         = {NULL,
                                       TRUE,
@@ -193,10 +519,14 @@ ModelRenderData D_8002CCBC         = {NULL,
                                       CULLMODE_BOTH};
 
 s32 D_8002CCFC = 0; // Unused.
+//D:8002CD00
 u32 num_bodies = 0;
+//D:8002CD04
 u32 num_male_heads = 0;
+//D:8002CD08
 u32 num_female_heads = 0;
 
+//D:8002CD0C
 s32 list_of_bodies[] = {
     BODY_Jungle_Commando,BODY_St_Petersburg_Guard,BODY_Russian_Soldier,BODY_Russian_Infantry,
     BODY_Janus_Special_Forces,BODY_Brosnan_Tuxedo,BODY_Boris,BODY_Ourumov,
@@ -211,6 +541,7 @@ s32 list_of_bodies[] = {
     BODY_Moonraker_Elite_1_Male,BODY_Moonraker_Elite_2_Female,-1,
 };
 
+//D:8002CDB8
 s32 random_male_heads[] = {
     HEAD_Male_Jim,HEAD_Male_Chris,HEAD_Male_Lee,HEAD_Male_Graeme,HEAD_Male_Steve_H,
     HEAD_Male_Neil,HEAD_Male_Robin,HEAD_Male_Des,HEAD_Male_Grant,HEAD_Male_Dave_Dr_Doak,
@@ -220,13 +551,18 @@ s32 random_male_heads[] = {
     -1
 };
 
+//D:8002CE20
 s32 random_female_heads[] = {
     HEAD_Female_Sally,HEAD_Female_Marion_Rosika,HEAD_Female_Mandy,HEAD_Female_Vivien, -1
 };
 
+//D:8002CE34
 u32 current_random_body = 0;
+//D:8002CE38
 u32 current_random_male_head = 0;
+//D:8002CE3C
 u32 current_random_female_head = 0;
+
 
 /*
 * Enemy accuracy modifier.
@@ -578,7 +914,6 @@ struct StruckAnim flinch_gun[] = {
 };
 
 
-
 struct explosion_death_animation D_8002E648[] = {
     { PTR_ANIM_death_explosion_forward, 0, 0.5, 9.0, 18.0, 29.0, -1.0 },
     { PTR_ANIM_death_explosion_forward, 1, 0.5, 9.0, 18.0, 29.0, -1.0 },
@@ -848,14 +1183,12 @@ struct anim_group_info *ptr_doubles_firing_animation_groups[] = {
 
 struct weapon_firing_animation_table crouched_rifle_firing_animation_group1[] = {
     { PTR_ANIM_fire_kneel_right_leg, 27.0, 0, 0, 0, -1.0, 35.0, 75.0, -1.0, -1.0, 31.0, 75.0, 0.87266463, -0.69813174, 0.90757126, -0.69813174, 1.5, 1.5 },
-#ifndef TARGET_N64
     /* PORT: on N64 this group has no terminator, so initResolveAnimGroupTable
      * runs into the adjacent crouched_rifle_firing_animation_groupA and stops
      * at its terminator (effective length 2). We spell out that effective table
      * explicitly because GCC's layout makes the implicit walk unsound. */
     { PTR_ANIM_fire_kneel_left_leg, 24.0, 0, 0, 0, -1.0, 46.0, 98.0, -1.0, -1.0, 41.0, 98.0, 0.87266463, -0.52359879, 1.134464, -0.69813174, 1.6, 1.6 },
     {0, 0.0, 0, 0, 0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
-#endif
 };
 
 struct weapon_firing_animation_table crouched_rifle_firing_animation_groupA[] = {
@@ -1463,6 +1796,22 @@ done:
 }
 
 
+/* ONLINE CO-OP (net/netent.c): a puppet placed from a snapshot. Its height
+ * each tick is the anim's plus the smoothed manground below; left alone, the
+ * predicted walk (chrUpdateAnim) eases toward a stale floor - 100+ units off
+ * on Dam's stairs. ground is this tile's; manground sits the host's easing
+ * offset (manground - ground there, `easeoff`) above it. */
+void portChrSnapGround(ChrRecord *chr, f32 ground, f32 easeoff)
+{
+    chr->ground = ground;
+    chr->manground = ground + easeoff;
+    chr->sumground = chr->manground / GROUND_SMOOTH_FACTOR;
+    if (easeoff <= 0.0f)
+    {
+        chr->fallspeed.y = 0.0f;
+    }
+}
+
 s32 sub_GAME_7F01FC10(Model *model, coord3d *src, coord3d *dst, f32 *ground_y)
 {
     ChrRecord *chr;
@@ -1536,6 +1885,10 @@ s32 sub_GAME_7F01FC10(Model *model, coord3d *src, coord3d *dst, f32 *ground_y)
                 chr->chrflags &= ~1;
                 chr->manground = chr->ground;
                 chr->sumground = chr->ground / GROUND_SMOOTH_FACTOR;
+                /* REAL BODY HEIGHT (bondview2.c playerTick): the body of a
+                 * player in the air stands at that player's feet, not on
+                 * the floor below them. Any other chr: the floor, as ever */
+                chr->manground = portPlayerBodyGround(chr, chr->ground);
 
                 rwdata->Header.unk34.y = rwdata->Header.unk24.y;
             }
@@ -1557,7 +1910,6 @@ s32 sub_GAME_7F01FC10(Model *model, coord3d *src, coord3d *dst, f32 *ground_y)
                 {
                     i = 0;
 
-#ifndef TARGET_N64
                     if (portSmoothOn())
                     {
                         /* ground-height follow advanced by the true delta,
@@ -1571,7 +1923,6 @@ s32 sub_GAME_7F01FC10(Model *model, coord3d *src, coord3d *dst, f32 *ground_y)
                         portDecayStep(&chr->fallspeed.z, tmp, dt);
                     }
                     else
-#endif
                     if (g_ClockTimer > 0)
                     {
                         tmp = FALLSPEED_DECAY;
@@ -1683,6 +2034,11 @@ PropRecord *init_GUARDdata_with_set_values(PropRecord *arg0, Model *arg1, struct
     var_s0 = NULL;
     var_v0 = 0;
 
+    if (g_PortChrForceSlot >= 0 && g_PortChrForceSlot < g_NumChrSlots && g_ChrSlots[g_PortChrForceSlot].model == NULL)
+    {   /* ONLINE CO-OP client: a guard the host spawned goes in the host's slot (portChrSpawnInSlot) */
+        var_s0 = &g_ChrSlots[g_PortChrForceSlot];
+    }
+    else
     for (var_v0 = 0; var_v0 < g_NumChrSlots; var_v0++)
     {
         if (g_ChrSlots[var_v0].model == NULL)
@@ -1693,13 +2049,23 @@ PropRecord *init_GUARDdata_with_set_values(PropRecord *arg0, Model *arg1, struct
     }
 
     arg0->type = PROP_TYPE_CHR;
+    chrCoopSlotFresh(var_s0);   /* Co-Op target table: not the last occupant's */
+    if (var_s0 != NULL && (var_s0 - g_ChrSlots) < PORT_CHR_SHADES_SLOTS)
+    {
+        g_PortChrShades[var_s0 - g_ChrSlots] = (u8) (g_PortChrShadesNext != 0);
+    }
+    g_PortChrShadesNext = 0;
     arg0->chr = var_s0;
     arg0->pos.f[0] = arg2->f[0];
     arg0->pos.f[1] = arg2->f[1];
     arg0->pos.f[2] = arg2->f[2];
     arg0->stan = arg4;
 
+#ifndef TARGET_N64
     sub_GAME_7F06FF5C(arg1, (void *) sub_GAME_7F01FC10);
+#else
+    sub_GAME_7F06FF5C(arg1, (s32) sub_GAME_7F01FC10);
+#endif
 
     arg1->unk00 = 0xA;
     arg1->chr = var_s0;
@@ -1810,7 +2176,11 @@ PropRecord *init_GUARDdata_with_set_values(PropRecord *arg0, Model *arg1, struct
 /**
  * Address 0x7F0203B8.
  */
-PropRecord * chrAllocate( Model * arg0, coord3d * arg1, f32 arg2,  StandTile * arg3, AIRecord *arg4)
+#ifndef TARGET_N64
+PropRecord * chrAllocate( Model * arg0, coord3d * arg1, f32 arg2,  StandTile * arg3, void * arg4)
+#else
+PropRecord * chrAllocate( Model * arg0, coord3d * arg1, f32 arg2,  StandTile * arg3, s32 arg4)
+#endif
 {
     PropRecord * ret;
     s32 phi_a0;
@@ -1819,7 +2189,7 @@ PropRecord * chrAllocate( Model * arg0, coord3d * arg1, f32 arg2,  StandTile * a
 
     if (ret != 0)
     {
-        ret = init_GUARDdata_with_set_values(ret, arg0, arg1, arg2, arg3, (struct AIListRecord *) arg4);
+        ret = init_GUARDdata_with_set_values(ret, arg0, arg1, arg2, arg3, arg4);
     }
 
     return ret;
@@ -1879,6 +2249,37 @@ void chrpropCleanupForRemoval(PropRecord *prop)
 }
 
 
+/**
+ * Address 0x7F020540 (VERSION_US, VERSION_JP).
+ * Address 0x7F0203B4 (VERSION_EU).
+ */
+void setAnimationRate(f32 arg0)
+{
+    s32 i;
+
+    animation_rate = arg0;
+
+    for (i=0; i<g_NumChrSlots; i++)
+    {
+        if (g_ChrSlots[i].model != NULL)
+        {
+#if defined(REFRESH_PAL)
+/* should reference D_80047E4C (1.2f) */
+            modelSetAnimPlaySpeed(g_ChrSlots[i].model, animation_rate * 1.2f, 600.0f);
+#else
+            modelSetAnimPlaySpeed(g_ChrSlots[i].model, animation_rate, 600.0f);
+#endif
+        }
+    }
+}
+
+
+f32 getAnimationRate(void)
+{
+  return animation_rate;
+}
+
+
 #ifdef GE_MODDED_CHEATS
 /* Remove a single-player third-person body without destroying mission props held in Bond's
  * inventory. chrpropCleanupForRemoval() frees every child object of the viewer prop, but a
@@ -1932,37 +2333,6 @@ void chrpropCleanupForThirdPersonToggle(PropRecord *prop)
     }
 }
 #endif
-
-
-/**
- * Address 0x7F020540 (VERSION_US, VERSION_JP).
- * Address 0x7F0203B4 (VERSION_EU).
- */
-void setAnimationRate(f32 arg0)
-{
-    s32 i;
-
-    animation_rate = arg0;
-
-    for (i=0; i<g_NumChrSlots; i++)
-    {
-        if (g_ChrSlots[i].model != NULL)
-        {
-#if defined(REFRESH_PAL)
-/* should reference D_80047E4C (1.2f) */
-            modelSetAnimPlaySpeed(g_ChrSlots[i].model, animation_rate * 1.2f, 600.0f);
-#else
-            modelSetAnimPlaySpeed(g_ChrSlots[i].model, animation_rate, 600.0f);
-#endif
-        }
-    }
-}
-
-
-f32 getAnimationRate(void)
-{
-  return animation_rate;
-}
 
 
 /**
@@ -2131,6 +2501,7 @@ bool chrCanUseDKModeScaling(s32 bodynum, s32 headnum)
 /**
  * Address: 7F02083C
  */
+void portChrNoteHead(ChrRecord *chr, Mtxf *matrix);   /* below: GE_SHOTDBG */
 void chrHandleJointPositioned(enum CHR_RENDER_PART bodypart, Mtxf *matrix)
 {
     f32 scale;
@@ -2178,6 +2549,10 @@ void chrHandleJointPositioned(enum CHR_RENDER_PART bodypart, Mtxf *matrix)
     }
 
     zrot = (yrot = (xrot = 0.0f));
+    if (bodypart == CHR_RENDERPART_HEAD)
+    {
+        portChrNoteHead(g_CurModelChr, matrix);
+    }
 
 #ifdef BUGFIX_R1
     //Use local chr earlier - although its just a pointer so...makes no difference?
@@ -2419,6 +2794,56 @@ void chrDetectRooms(ChrRecord *self)
 /**
  * Address 0x7F020E40.
  */
+/* CO-OP: the player whose viewport pass last built a chr's matrices (its
+ * held guns' too). Passes run per player in a shuffled order and the AI runs
+ * at the top of chrTick, before this pass builds them: chraction.c's barrel
+ * correction reads those matrices only in a pass of the same player. */
+#define PORT_CHR_MTX_SLOTS 256
+static s8 s_PortChrMtxPlayer[PORT_CHR_MTX_SLOTS];
+
+s32 portChrMtxPlayer(ChrRecord *chr)
+{
+    if (g_ChrSlots == NULL || chr < g_ChrSlots || chr >= g_ChrSlots + g_NumChrSlots || (chr - g_ChrSlots) >= PORT_CHR_MTX_SLOTS)
+    {
+        return -1;
+    }
+    return s_PortChrMtxPlayer[chr - g_ChrSlots];
+}
+
+/* GE_SHOTDBG (netent.c netCoopShotLog): each chr's head joint in the world,
+ * from the last pass that built its matrices (what a shot is tested against) */
+static coord3d s_PortHeadPos[PORT_CHR_MTX_SLOTS];
+static s32 s_PortHeadTime[PORT_CHR_MTX_SLOTS];
+
+void portChrNoteHead(ChrRecord *chr, Mtxf *matrix)
+{
+    coord3d p;
+
+    if (g_ChrSlots == NULL || chr == NULL || chr < g_ChrSlots || chr >= g_ChrSlots + g_NumChrSlots
+        || (chr - g_ChrSlots) >= PORT_CHR_MTX_SLOTS || matrix == NULL || currentPlayerGetViewToWorldMtxf() == NULL)
+    {
+        return;
+    }
+    p.x = matrix->m[3][0];
+    p.y = matrix->m[3][1];
+    p.z = matrix->m[3][2];
+    mtx4TransformVecInPlace(currentPlayerGetViewToWorldMtxf(), &p);
+    s_PortHeadPos[chr - g_ChrSlots] = p;
+    s_PortHeadTime[chr - g_ChrSlots] = g_GlobalTimer;
+}
+
+s32 portChrHeadPos(ChrRecord *chr, coord3d *out)   /* the g_GlobalTimer it was taken at, -1 none */
+{
+    if (g_ChrSlots == NULL || chr < g_ChrSlots || chr >= g_ChrSlots + g_NumChrSlots || (chr - g_ChrSlots) >= PORT_CHR_MTX_SLOTS
+        || s_PortHeadTime[chr - g_ChrSlots] == 0)
+    {
+        return -1;
+    }
+    *out = s_PortHeadPos[chr - g_ChrSlots];
+    return s_PortHeadTime[chr - g_ChrSlots];
+}
+
+static s32 s_PortChrRootTicked; /* ONLINE CO-OP: chrUpdateAnim moved the chr by its anim this pass (netCoopChrTicked) */
 void chrUpdateAnim(ChrRecord *chr, chranimticks_t tickamount)
 {
     Model *model;
@@ -2429,6 +2854,7 @@ void chrUpdateAnim(ChrRecord *chr, chranimticks_t tickamount)
 
     if (!(chr->hidden & CHRHIDDEN_FREEZE))
     {
+        s_PortChrRootTicked = 1;
         getsuboffset(model, &chr->prevpos);
         chrModelTickAnim(model, tickamount, 1);
         subcalcpos(model);
@@ -2443,6 +2869,15 @@ void chrUpdateAnim(ChrRecord *chr, chranimticks_t tickamount)
     getsuboffset(model, &prop->pos);
 }
 
+
+/* Co-Op runs propsTick once per viewport (lv.c). Only the first pass is a
+ * chr's tick; on a later pass it is placed and drawn for that camera and no
+ * time passes for it. Asked afresh at each use: chrTick swaps the current
+ * player around the AI. */
+static s32 portCoopChrLaterPass(PropRecord *prop)
+{
+    return portCoopActive() && prop->type == PROP_TYPE_CHR && get_player_position_in_shuffled(get_cur_playernum()) != 0;
+}
 
 /**
  * Address:
@@ -2459,15 +2894,11 @@ void chrUpdateAnim(ChrRecord *chr, chranimticks_t tickamount)
  * - Drop held items
  * - Fire held weapons
  */
-#ifndef TARGET_N64
 u32 g_PortHwChrsTicked; /* GE HW pacing: characters simulated this tick (frametiming.c snapshots it) */
-#endif
 s32 chrTick(PropRecord *prop)
 {
     ModelRenderData renderdata;
-#ifndef TARGET_N64
     g_PortHwChrsTicked++;
-#endif
     ChrRecord *chr;
     Model *model;
     s32 headSwitchVisible;
@@ -2482,16 +2913,13 @@ s32 chrTick(PropRecord *prop)
     chr = prop->chr;
     model = chr->model;
     headVisible = 1;
-#ifndef TARGET_N64
     tickamount = portAnimTicks();
-#else
-    tickamount = g_ClockTimer;
-#endif
 
 #ifdef GE_MODDED_CHEATS
     /* Simulation runs on the first player pass; later split-screen passes
      * only do viewer-specific visibility and render work for a Simulant. */
     botMode = gamemode == GAMEMODE_MULTI
+        && !portCoopActive()
         && prop->type == PROP_TYPE_CHR
         && modMpBotsGetSlotForChr(chr) >= 0;
     botFullTick = !botMode || get_player_position_in_shuffled(get_cur_playernum()) == 0;
@@ -2516,11 +2944,32 @@ s32 chrTick(PropRecord *prop)
         }
         else
         {
-#ifdef GE_MODDED_CHEATS
-            if (!botMode || botFullTick)
-#endif
+            /* CO-OP: propsTick runs once per viewport (lv.c), and only the
+             * first pass is the chr's tick - later passes place and draw it
+             * for their own camera. The AI runs as its target player. */
+            if (!portCoopActive())
             {
-                chrlvActionTick(chr);
+#ifdef GE_MODDED_CHEATS
+                if (!botMode || botFullTick)
+#endif
+                {
+                    chrlvActionTick(chr);
+                }
+            }
+            else if (get_player_position_in_shuffled(get_cur_playernum()) == 0)
+            {
+                const s32 self = get_cur_playernum();
+                s32 target = chrCoopTargetPlayer(chr);
+
+
+                if (target >= 0)
+                {
+                    g_PortCoopRenderPlayer = self;
+                    set_cur_player(target);
+                    chrlvActionTick(chr);
+                    set_cur_player(self);
+                    g_PortCoopRenderPlayer = -1;
+                }
             }
 
             if (chr->model == NULL)
@@ -2541,6 +2990,20 @@ s32 chrTick(PropRecord *prop)
             osSyncPrintf("anim=%d frame=%f backy=%f\n", g_AnimationTablePointerCountRelated, chr->model->animframe1, (chr->aimendlshoulder * 360.0) / 6.283185);
 #endif
         }
+    }
+
+    if (portCoopChrLaterPass(prop))
+    {
+        tickamount = 0;   /* a later viewport's pass: no time passes for the chr */
+    }
+    else if (portCoopActive() && prop->type == PROP_TYPE_VIEWER && portCoopBodyPassOnce()
+             && (getPlayerPointerIndex(prop) >= 0) && (g_playerPointers[getPlayerPointerIndex(prop)]->cameramode == 1)
+             && get_player_position_in_shuffled(get_cur_playernum()) != 0)
+    {   /* ...and for a player's body in the cutscene camera (the Bond swirl's
+         * intro anim, a script's anim on it): playerTick ticks every body on
+         * every pass, so with N players it played N times as fast (Murk:
+         * "bond swirl cutscenes like Runway's is also super fast") */
+        tickamount = 0;
     }
 
     if (chr->hidden & CHRHIDDEN_REMOVE)
@@ -2565,6 +3028,7 @@ s32 chrTick(PropRecord *prop)
         }
     }
 
+    s_PortChrRootTicked = 0;
     if (chr->chrflags & CHRFLAG_HIDDEN)
     {
         headSwitchVisible = 0;
@@ -2678,12 +3142,12 @@ after_position_update:
         chr->hidden |= CHRHIDDEN_BACKGROUND_AI;
     }
 
+    if (!portCoopChrLaterPass(prop)
 #ifdef GE_MODDED_CHEATS
-    if (!botMode || botFullTick)
+        && (!botMode || botFullTick)
 #endif
-    {
-        chrUpdateAimProperties(chr);
-    }
+    )
+    chrUpdateAimProperties(chr);
 
     if (chr->field_20 != NULL)
     {
@@ -2727,9 +3191,11 @@ after_position_update:
 
         if (g_CurModelChr->flinchcnt >= 0)
         {
+            if (!portCoopChrLaterPass(prop)
 #ifdef GE_MODDED_CHEATS
-            if (!botMode || botFullTick)
+                && (!botMode || botFullTick)
 #endif
+            )
             g_CurModelChr->flinchcnt += g_ClockTimer;
 
 #ifdef VERSION_EU
@@ -2743,6 +3209,10 @@ after_position_update:
         }
 
         subcalcmatrices(&renderdata, model);
+        if (g_ChrSlots != NULL && chr >= g_ChrSlots && chr < g_ChrSlots + g_NumChrSlots && (chr - g_ChrSlots) < PORT_CHR_MTX_SLOTS)
+        {
+            s_PortChrMtxPlayer[chr - g_ChrSlots] = (s8) get_cur_playernum();   /* portChrMtxPlayer */
+        }
 
         g_ModelJointPositionedFunc = NULL;
         modelSetDistanceScale(1.0f);
@@ -2762,13 +3232,11 @@ after_position_update:
         chrRenderHeldWeapon(prop, GUNLEFT, (Gfx **)(&chr->field_20));
 
         if (chr->handle_positiondata_hat != NULL
-#ifndef TARGET_N64
             /* PORT (triage F1.2): the MP crash faulted below in
              * modelFindNodeMtx on a garbage hat attach chain. Validate
              * every link (prop->obj->model->attachedto_objinst) and skip
              * the hat render for this chr if any is stray. */
             && !portChrHatChainLooksBad(chr)
-#endif
             )
         {
             ObjectRecord *hatobj;
@@ -2784,7 +3252,8 @@ after_position_update:
 
             instcalcmatrices(&renderdata, hatmodel);
 
-            if ((chr->headnum >= HEAD_START) && (chr->headnum < BODY_Female_Sally))
+            /* this cart's bounds and row base (cartconst.c CK_HEADHAT_*) */
+            if ((chr->headnum >= CART_K(CK_HEADHAT_LO, HEAD_START)) && (chr->headnum < CART_K(CK_HEADHAT_HI, BODY_Female_Sally)))
             {
                 coord3d pos;
                 f32 xscale;
@@ -2802,8 +3271,8 @@ after_position_update:
 
                 hat = get_hat_model(chr->handle_positiondata_hat);
 
-                headindex = chr->headnum - HEAD_START;
-                entry = &((struct headHat (*)[6]) headHat_array_8003E464)[headindex][hat];
+                headindex = chr->headnum + CART_K(CK_HEADHAT_ADJ, -HEAD_START);
+                entry = &((struct headHat *) portHeadHatRow(headindex))[hat];
 
                 if (!get_debug_render_raster())
                 {
@@ -2975,7 +3444,9 @@ after_position_update:
             {
                 PropRecord *nextprop = dropprop->prev;
 
-                objDrop(dropprop);
+                if (objDrop(dropprop))
+                {
+                }
 
                 dropprop = nextprop;
             }
@@ -2983,7 +3454,25 @@ after_position_update:
             chr->hidden &= ~CHRHIDDEN_DROP_HELD_ITEMS;
         }
 
-        chrlvTriggerFireWeapon(chr);
+        if (!portCoopActive())
+        {
+            chrlvTriggerFireWeapon(chr);
+        }
+        else if (get_player_position_in_shuffled(get_cur_playernum()) == 0)
+        {   /* the shot goes at the target; the muzzle is placed with this
+             * viewport's camera (chraction.c, g_PortCoopRenderPlayer) */
+            const s32 self = get_cur_playernum();
+            const s32 target = chrCoopPeekTarget(chr);
+
+            if (target >= 0)
+            {
+                g_PortCoopRenderPlayer = self;
+                set_cur_player(target);
+                chrlvTriggerFireWeapon(chr);
+                set_cur_player(self);
+                g_PortCoopRenderPlayer = -1;
+            }
+        }
     }
 
     return TICKOP_NONE;
@@ -3013,7 +3502,6 @@ void chrDropItems(ChrRecord *self)
 
     self->hidden |= 1;
 }
-
 
 
 /**
@@ -3050,7 +3538,6 @@ void chrGetgBloodColour(rgba_u8 *colour)
 }
 
 
-
 /**
  * Address 0x7F021BFC.
 */
@@ -3080,19 +3567,13 @@ Gfx *chrRenderProp(PropRecord *prop, Gfx *gdl, s32 withalpha)
     chrmodel = chr->model;
     chrfadealpha = (s32) chr->fadealpha;
 
-#ifndef TARGET_N64
     /* GE_INTRODBG=1 diagnostic: once a second, log every chr reaching the
      * render path while a fixed intro camera is up (its rooms, whether each is
      * rendered, eye depth, fade alpha). Pair with GE_PORTALDBG=1 to see which
      * portal walk let a room in. */
     {
-        extern char *getenv(const char *);
-        extern u32 bondviewGetCameraMode(void);
-        extern f32 portWideFactor(void);
-        extern s32 portFullHeightActive(void);
-        extern void chraiGetPropRoomIds(PropRecord *self, s32 *roomids);
         static s32 s_IntroDbg = -1;
-        if (s_IntroDbg < 0) { s_IntroDbg = getenv("GE_INTRODBG") != NULL; }
+        portEnvSet("GE_INTRODBG", &s_IntroDbg);
         if (s_IntroDbg && (bondviewGetCameraMode() == 1 || bondviewGetCameraMode() == 2) && (g_GlobalTimer % 60) == 0)
         {
             s32 rooms[8];
@@ -3107,9 +3588,6 @@ Gfx *chrRenderProp(PropRecord *prop, Gfx *gdl, s32 withalpha)
                * the camera-forward distance, chrobjFogVisRangeRelated fade on
                * zDepth), evaluated regardless of distance_fading so the
                * numbers exist even when the gate is off. */
-                extern coord3d *bondviewGetCurrentPlayersPosition(void);
-                extern Mtxf *camGetWorldToScreenMtxf(void);
-                extern f32 getPlayer_c_lodscalez(void);
                 extern struct NearFogRecord *fogGetNearFogValuesP(void);
                 f32 *nfd = (f32 *) fogGetNearFogValuesP(); /* NearFog, MaxVisRange, MaxObfuscationRange (f32 record) */
                 f32 size = getinstsize(chrmodel);
@@ -3134,7 +3612,6 @@ Gfx *chrRenderProp(PropRecord *prop, Gfx *gdl, s32 withalpha)
             }
         }
     }
-#endif
 
     if (!(chr->chrflags & CHRFLAG_04000000))
     {
@@ -3226,6 +3703,22 @@ Gfx *chrRenderProp(PropRecord *prop, Gfx *gdl, s32 withalpha)
             chrShade.g = chr->shadecol.g;
             chrShade.b = chr->shadecol.b;
             chrShade.a = chr->shadecol.a;
+
+            {   /* PORT: Highlight Teams (Gameplay Options, port_mpcheats.c id 207). Perfect Dark's
+                 * scenarioHighlightProp: in a team game the team's color REPLACES the body's shade
+                 * color at weight 75/255 - the same fog-register blend this draw already uses. */
+                s32 seat;
+
+                if (portMpCheatOn(207) && portMpTeamsOn() && !portCoopActive() && (seat = getPlayerPointerIndex(prop)) >= 0)
+                {
+                    const u32 c = portMpTeamRGB(portMpTeamOf(seat), 2);   /* red, blue, green, gold */
+
+                    chrShade.r = (c >> 16) & 0xFF;
+                    chrShade.g = (c >> 8) & 0xFF;
+                    chrShade.b = c & 0xFF;
+                    chrShade.a = 75;
+                }
+            }
 
             lerp_rgba_s32_with_rgba_f32(&chrShade, spBC, &spC0);
 
@@ -3496,13 +3989,7 @@ after_opcode:
         paintval += 50;
     }
 
-#ifdef PORT_LP64
-    /* a Vertex has no room for a host pointer: the related node comes from the side table */
-    relatednode = (((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionRelatedNodes != NULL)
-                      ? ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionRelatedNodes[bestindex] : NULL;
-#else
-    relatednode = (ModelNode *) ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode;
-#endif
+    relatednode = (ModelNode *) (uintptr_t) ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode;
 
     if (relatednode != NULL)
     {
@@ -3570,15 +4057,270 @@ after_opcode:
             index = relatedrodata->PointUsage[index];
         }
     }
-#ifndef TARGET_N64
     { /* port: the per-instance vertices were edited in place - any GPU-retained part on them is stale (roc_hooks.c) */
-        extern void portPartCacheVerticesFreed(const void *vtx);
         portPartCacheVerticesFreed(((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices);
         if (relatedrwdata != NULL) portPartCacheVerticesFreed(relatedrwdata->Vertices);
     }
-#endif
 }
 
+// port: random blood colours. 95% of this is a copy of chrCreateBloodStain
+void chrCreateBloodStainRandom(Model *model, s32 arg1, ModelNode *root, struct coord3d *pos)
+{
+    s32 sp_pos[3];
+    s32 unused_stack_pad[1];
+    s32 bestdist;
+    ModelNode *bestnode;
+    s32 bestindex;
+    ModelNode *node;
+    s32 opcode;
+    ModelRoData_DisplayList_CollisionRecord *rodata;
+    ModelRoData_DisplayList_CollisionRecord *relatedrodata;
+    ModelRwData_DisplayList_CollisionRecord *relatedrwdata;
+    ModelNode *relatednode;
+    ModelNode *rwdata;
+    Vertex *vtx;
+    Vertex *newvertices;
+    s32 i;
+    s32 n;
+    s32 paintval;
+    s32 relatedindex;
+    
+    s32 redval = 0;
+    s32 greenval = 0;
+    s32 blueval = 0;
+    if (portRandomBlood()){
+
+        i = (randomGetNext() & 0xff);
+        if (i <= 31){
+            /*clamp the colour values so they aren't too dark or too bright*/
+            i = (randomGetNext() & 0xbf);
+            i = (i < 50) ? 50 : i;
+            redval = i;
+            greenval = i;
+            blueval = i;
+        }else
+        {
+            i = (randomGetNext() & 0xff);
+            i = (i < 50) ? 50 : i;
+            redval = i;
+            i = (randomGetNext() & 0xff);
+            i = (i < 50) ? 50 : i;
+            blueval = i;
+            i = (randomGetNext() & 0xff);
+            i = (i < 50) ? 50 : i;
+            greenval = i;
+        }
+    }
+
+    sp_pos[0] = pos->x;
+    sp_pos[1] = pos->y;
+    sp_pos[2] = pos->z;
+
+    bestnode = NULL;
+    bestindex = 0;
+    bestdist = 0x7fffffff;
+    node = root;
+
+    while (node != NULL)
+    {
+        opcode = node->Opcode & 0xff;
+
+        if (opcode == MODELNODE_OPCODE_LOD)
+        {
+            goto apply_distance;
+        }
+
+        if (opcode == MODELNODE_OPCODE_SWITCH)
+        {
+            goto apply_toggle;
+        }
+
+        if (opcode == MODELNODE_OPCODE_HEAD)
+        {
+            goto apply_head;
+        }
+
+        if (opcode != MODELNODE_OPCODE_DLCOLLISION)
+        {
+            goto after_opcode;
+        }
+
+        rodata = &node->Data->DisplayListCollisions;
+        n = 0;
+
+        if (rodata->numCollisionVertices > 0)
+        {
+            vtx = rodata->CollisionVertices;
+
+            do
+            {
+                s32 dx;
+                s32 dy;
+                s32 dz;
+                s32 dist;
+
+                dx = sp_pos[0] - vtx->coord.x;
+                dy = sp_pos[1] - vtx->coord.y;
+                dz = sp_pos[2] - vtx->coord.z;
+                dist = ((((u32) dx) * ((u32) dx)) + (((u32) dy) * ((u32) dy))) + (((u32) dz) * ((u32) dz));
+
+                if (dist < bestdist)
+                {
+                    bestdist = dist;
+                    bestnode = node;
+                    bestindex = n;
+                }
+
+                n++;
+                vtx++;
+            }
+            while (n < rodata->numCollisionVertices);
+        }
+
+        goto after_opcode;
+
+apply_distance:
+        modelApplyDistanceRelations(model, node);
+        goto after_opcode;
+
+apply_toggle:
+        modelApplyToggleRelations(model, node);
+        goto after_opcode;
+
+apply_head:
+        modelApplyHeadRelations(model, node);
+
+after_opcode:
+        if ((node->Child != NULL) && ((node == root) || ((opcode != MODELNODE_OPCODE_BBOX) && (opcode != MODELNODE_OPCODE_OP17))))
+        {
+            node = node->Child;
+        }
+        else
+        {
+            while (node != NULL)
+            {
+                if (node == root)
+                {
+                    node = NULL;
+                    break;
+                }
+
+                if (node->Next != NULL)
+                {
+                    node = node->Next;
+                    break;
+                }
+
+                node = node->Parent;
+            }
+        }
+    }
+
+    if (bestnode == NULL)
+    {
+        return;
+    }
+
+    node = (ModelNode *) bestnode->Data;
+    rwdata = (ModelNode *) modelGetNodeRwData(model, bestnode);
+    relatedrodata = NULL;
+    relatedrwdata = NULL;
+    relatedindex = 0;
+    paintval = (randomGetNext() % 50) + 20;
+
+    if (arg1 == 8)
+    {
+        paintval += 100;
+    }
+
+    if (arg1 == 0x0f)
+    {
+        paintval += 50;
+    }
+
+    relatednode = (ModelNode *) ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode;
+
+    if (((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedNode != NULL)
+    {
+        relatedrodata = &relatednode->Data->DisplayListCollisions;
+        relatedrwdata = (ModelRwData_DisplayList_CollisionRecord *) modelGetNodeRwData(model, relatednode);
+        relatedindex = ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].CollisionRelatedIndex;
+    }
+
+    if (((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices == ((ModelRoData_DisplayList_CollisionRecord *) node)->Vertices)
+    {
+        newvertices = (Vertex *) vtxstore_allocate(((ModelRoData_DisplayList_CollisionRecord *) node)->numVertices, 0xcccc, 0, 0);
+
+        if (newvertices != NULL)
+        {
+            s32 j;
+
+            ((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices = newvertices;
+
+            for (j = 0; j < ((ModelRoData_DisplayList_CollisionRecord *) node)->numVertices; j++)
+            {
+                newvertices[j] = ((ModelRoData_DisplayList_CollisionRecord *) node)->Vertices[j];
+            }
+        }
+    }
+
+    if ((relatedrwdata != NULL) && (relatedrwdata->Vertices == relatedrodata->Vertices))
+    {
+        newvertices = (Vertex *) vtxstore_allocate(relatedrodata->numVertices, 0xcccc, 0, 0);
+
+        if (newvertices != NULL)
+        {
+            s32 j;
+
+            relatedrwdata->Vertices = newvertices;
+
+            for (j = 0; j < relatedrodata->numVertices; j++)
+            {
+                newvertices[j] = relatedrodata->Vertices[j];
+            }
+        }
+    }
+
+    if (((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices != ((ModelRoData_DisplayList_CollisionRecord *) node)->Vertices)
+    {
+        s32 index;
+
+        index = ((ModelRoData_DisplayList_CollisionRecord *) node)->CollisionVertices[bestindex].index;
+
+        while (index >= 0)
+        {
+            ((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices[index].a = paintval;
+            if (portRandomBlood()){ /*randomly color the blood*/
+                ((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices[index].r += redval;
+                ((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices[index].g += greenval;
+                ((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices[index].b += blueval;
+            }
+            index = ((ModelRoData_DisplayList_CollisionRecord *) node)->PointUsage[index];
+        }
+    }
+
+    if ((relatedrwdata != NULL) && (relatedrwdata->Vertices != relatedrodata->Vertices))
+    {
+        s32 index;
+
+        index = relatedrodata->CollisionVertices[relatedindex].index;
+
+        while (index >= 0)
+        {
+            relatedrwdata->Vertices[index].a = paintval;
+            if (portRandomBlood()){ /*randomly color the blood*/
+                relatedrwdata->Vertices[index].r = redval;
+                relatedrwdata->Vertices[index].g = greenval;
+                relatedrwdata->Vertices[index].b = blueval;
+            }
+            index = relatedrodata->PointUsage[index];
+        }
+    }
+    { /* port: the per-instance vertices were edited in place - any GPU-retained part on them is stale (roc_hooks.c) */
+        portPartCacheVerticesFreed(((ModelRwData_DisplayList_CollisionRecord *) rwdata)->Vertices);
+        if (relatedrwdata != NULL) portPartCacheVerticesFreed(relatedrwdata->Vertices);
+    }
+}
 
 /**
  *
@@ -3739,7 +4481,6 @@ void chrTestHit(PropRecord *prop, ShotData *shotdata)
     }
 }
 
-#ifndef TARGET_N64
 /**
  * Enemy friendly fire: work out which body part a guard's stray shot struck, so
  * a head is a head and a limb a limb (Rare's guard-on-guard path passes
@@ -3831,7 +4572,6 @@ s32 portChrStrayHitPart(PropRecord *prop, coord3d *from, coord3d *dir)
     }
     return hitpart;
 }
-#endif
 
 
 /**
@@ -3877,14 +4617,19 @@ void chrHandleBulletHit(struct ShotData *shot, struct BulletHit *bhit)
     // Point the tracer effect towards the impact position.
     gunSetTracerTarget(&nearhitpos);
 
+    {
     // Make a fleshy impact sound.
     recall_joy2_hits_edit_detail_edit_flag(shot->weapon, bhit->prop, -1);
 
     chrCreateHitPuffs(bhit->prop, bhit->hitpart, &hitpos, &nearhitpos);
+    }
+
 
     // Apply damage to the character.
     if (!handles_shot_actors(chr, bhit->hitpart, &shot->dir, shot->weapon, TRUE)) {
-        return;
+        {
+            return;
+        }
     }
 
     if (bhit->hitpart == HIT_GUN) {
@@ -3960,9 +4705,18 @@ void chrHandleBulletHit(struct ShotData *shot, struct BulletHit *bhit)
     matrix_4x4_set_inverse_rotation_and_translation(mtx, &invmtx);
     mtx4TransformVecInPlace(&invmtx, &jointpos);
 
-    // Create a blood stain at the impact point.
-    chrCreateBloodStain(bhit->model, bhit->hitpart, bhit->node, &jointpos);
+    // Create a blood stain at the impact point (PR #114: the Paintball cheat
+    // may colour it at random - [display] random_blood).
+    if (!cheatIsActive(CHEAT_PAINTBALL))
+    {
+        chrCreateBloodStain(bhit->model, bhit->hitpart, bhit->node, &jointpos);
+    }
+    else
+    {
+        chrCreateBloodStainRandom(bhit->model, bhit->hitpart, bhit->node, &jointpos);
+    }
 }
+
 
 
 /**
@@ -4050,6 +4804,7 @@ void chrCheckGuardsHeardSound(f32 noise)
 {
     s32 i;
 
+
     for (i=0; i<g_NumChrSlots; i++)
     {
         if (g_ChrSlots[i].model != NULL)
@@ -4076,9 +4831,7 @@ ChrRecord* chrFindByLiteralId(s32 index)
 
     for (i=0; i<g_NumChrSlots; i++)
     {
-#ifndef TARGET_N64
         g_PortHwWork[PORTHW_CHRFIND_STEPS]++;
-#endif
         if (g_ChrSlots[i].model != NULL && g_ChrSlots[i].chrnum == index)
         {
             return &g_ChrSlots[i];
@@ -4246,9 +4999,10 @@ s32 chrGetOnscreenRenderBounds(PropRecord *arg0, struct coord3d *arg1, struct co
 
 
 #ifdef GE_MODDED_CHEATS
-/* Campaign co-op is not part of this port, so no chr is ever an escort. */
+/* Simulants only run in competitive multiplayer, never as campaign escorts. */
 s32 chrCoopIsEscortCandidate(ChrRecord *chr)
 {
+    (void) chr;
     return FALSE;
 }
 #endif

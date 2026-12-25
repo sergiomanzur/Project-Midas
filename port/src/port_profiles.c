@@ -60,39 +60,23 @@
 #include <direct.h> /* _mkdir */
 #endif
 #include <ultra64.h>
+#include "port_input.h"
+#include "port_joyport.h"
 
 extern const char *portRootPath(const char *name); /* main.c: <exe dir>/name */
 extern void portConLogf(const char *fmt, ...);       /* port_console.c */
 extern s32 portVideoIniSetKey(const char *key, const char *value);
-void portProfileClear(s32 player);
 
-/* input_pc.c - by pad SLOT, which is what a player is */
-extern s32 portInputSlotDevice(s32 slot);
-extern s32 portInputStyleRaw(s32 slot);
-extern const char *portInputStyleName(s32 code);
-extern s32 portInputStyleCode(const char *name);
-extern void portInputDeviceStyleSet(s32 dev, s32 style);
-extern s32 portInputDeviceModeIsN64(s32 dev);
-extern void portInputDeviceModeSet(s32 dev, s32 isN64);
 extern s32 portPlayerLookUpright(s32 player);   /* options.c: 1 upright, 0 reverse, the player's own or the global */
 extern s32 portPlayerLookAhead(s32 player);     /* options.c: 1 on, 0 off, the player's own or the global */
 extern s32 portPlayerAutoAim(s32 player);       /* options.c: the same for Auto-Aim */
 extern s32 portPlayerCrosshairOwn(s32 player);  /* video.c: -2 none, -1 red, else 0xRRGGBB */
-extern s32 portInputLayoutCount(void);
-extern const char *portInputLayoutName(s32 i);
-extern s32 portInputLayoutApply(s32 dev, s32 i);
-extern s32 portInputLayoutFitsSlot(s32 slot, s32 i);
-extern const char *portInputLayoutActive(s32 dev);
-extern void portInputLayoutReconcileMode(s32 dev);
 /* front.c - the MP setup's character pick per player: an index into
  * mp_chr_setup[] (Rare's 64 plus the port's outfits), -1 until the setup has
  * been opened once */
-extern s32 player_char[4];
+extern s32 player_char[];   /* front.c: MAX_PLAYER_COUNT wide */
 extern s32 portMpCharCount(void);
 #define PROFILE_CHARACTERS portMpCharCount()
-/* joy_port.c */
-extern s32 portJoyPortPadOptGet(s32 pad, s32 which);
-extern void portJoyPortPadOptSet(s32 pad, s32 which, s32 v);
 
 #define PROFILE_DIR      "Data/Profiles"   /* under Data, with the saves */
 #define PROFILE_DIR_OLD  "Profiles"        /* older builds: next to ge.exe */
@@ -321,7 +305,9 @@ const char *portProfileActive(s32 player)
 /** The player's label in a match: the profile's name, or NULL = say "P<n>". */
 const char *portProfilePlayerLabel(s32 player)
 {
-    const char *n = portProfileActive(player);
+    const char *n;
+
+    n = portProfileActive(player);
 
     return (n[0] != '\0') ? n : NULL;
 }
@@ -393,6 +379,8 @@ s32 portProfileDelete(s32 player, const char *name)
     }
     if (player >= 0 && player < PROFILE_PLAYERS && profSeatOf(name, -1) == player)
     {
+        extern void portProfileClear(s32 player);   /* below */
+
         portProfileClear(player);
     }
     if (remove(profPath(name)) != 0)
@@ -491,40 +479,15 @@ s32 portNameIsReserved(const char *out)
 
 static s32 profCleanName(const char *in, char *out, s32 n)
 {
-    s32 len = 0;
-    s32 i;
+    extern s32 portNameClean(const char *in, char *out, s32 n);   /* port_namelist.c */
 
-    while (*in == ' ')
+    if (!portNameClean(in, out, n))
     {
-        in++;
+        return 0;
     }
-    for (i = 0; in[i] != '\0' && len < n - 1; i++)
-    {
-        const char c = in[i];
-
-        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"'
-            || c == '<' || c == '>' || c == '|' || (unsigned char) c < 0x20)
-        {
-            continue;
-        }
-        out[len++] = c;
-    }
-    while (len > 0 && (out[len - 1] == ' ' || out[len - 1] == '.'))
-    {
-        len--;
-    }
-    out[len] = '\0';
     /* midas.ini's playerN_profile=none means NO profile, so a profile with that
      * name would be forgotten at the next launch */
-    if (strcmp(out, "none") == 0)
-    {
-        return 0;
-    }
-    if (portNameIsReserved(out))
-    {
-        return 0;
-    }
-    return len > 0;
+    return strcmp(out, "none") != 0;
 }
 
 /* AUTOSAVE: every frontend frame each active player's file is re-derived
@@ -630,7 +593,7 @@ static void profFormat(s32 player, const char *clean, char *out, size_t size)
         /* Only record a mode the player CHOSE. A guessed one (a raphnet, an
          * N64-named pad) written as explicit would force it onto whatever pad
          * loads the profile next. */
-        extern s32 portInputDeviceModeRaw(s32 dev);   /* input_pc.c: 0 auto / 1 port / 2 n64 */
+        /* input_pc.c: 0 auto / 1 port / 2 n64 */
         const s32 rawmode = portInputDeviceModeRaw(dev);
 
         if (rawmode != 0)
@@ -678,14 +641,17 @@ static void profFormat(s32 player, const char *clean, char *out, size_t size)
         }
     }
     /* always_walk is retired: no longer written; an old profile's line is read and ignored */
-    PROF_PUT("detonate_use_reload=%d\n", (int) portJoyPortPadOptGet(player, 1));
+    PROF_PUT("detonate_use_reload=%d\n", (int) portJoyPortPadOptGet(player, PORTJOY_PADOPT_DETONATE));
     PROF_PUT("[multiplayer]\n");
     /* Save the character the MP setup picked. Before it has picked one
      * (player_char -1: fresh boot, solo play), keep the file's own, so changing
      * another setting doesn't overwrite the saved character with the default
      * lineup. */
-    PROF_PUT("character=%d\n", (int) ((player_char[player] >= 0) ? player_char[player]
-                                      : (sCarry[player].character >= 0) ? sCarry[player].character : player));
+    {
+        s32 ch = (player_char[player] >= 0) ? player_char[player]
+               : (sCarry[player].character >= 0) ? sCarry[player].character : player;
+        PROF_PUT("character=%d\n", (int) ch);
+    }
 #undef PROF_PUT
 }
 
@@ -752,7 +718,17 @@ s32 portProfileSave(s32 player, const char *name)
     }
     if (strcmp(sActive[player], clean) != 0)
     {   /* a new owner of this name: the file's pad keys, if it has any */
+        /* ...and the character player N plays right now: with no MP pick yet
+         * (player_char -1) that is the active profile's, else player 1's
+         * online one - not the lineup's default, which made every New
+         * Profile Bond (profchar, Murk 2026-11-08) */
+        s32 ch = (player_char[player] < 0) ? portProfileCharacter(player) : -1;
+
         profCarryRead(player, clean);
+        if (ch >= 0 && ch < PROFILE_CHARACTERS)
+        {
+            sCarry[player].character = ch;
+        }
     }
     profFormat(player, clean, sLastText[player], sizeof(sLastText[player]));
     sPendText[player][0] = '\0';
@@ -900,15 +876,15 @@ s32 portProfileLoad(s32 player, s32 i)
         }
         else if (strcmp(line, "look_updown") == 0)
         {
-            portJoyPortPadOptSet(player, 2, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_LOOK_UPDOWN, atoi(val) != 0);
         }
         else if (strcmp(line, "look_ahead") == 0)
         {
-            portJoyPortPadOptSet(player, 3, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_LOOK_AHEAD, atoi(val) != 0);
         }
         else if (strcmp(line, "auto_aim") == 0)
         {
-            portJoyPortPadOptSet(player, 4, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_AUTO_AIM, atoi(val) != 0);
         }
         else if (strcmp(line, "crosshair_color") == 0)
         {   /* through midas.ini's own parser, so "default" / hex / "-" mean what they mean there */
@@ -955,7 +931,7 @@ s32 portProfileLoad(s32 player, s32 i)
         }
         else if (strcmp(line, "detonate_use_reload") == 0)
         {
-            portJoyPortPadOptSet(player, 1, atoi(val) != 0);
+            portJoyPortPadOptSet(player, PORTJOY_PADOPT_DETONATE, atoi(val) != 0);
         }
         else if (strcmp(line, "character") == 0)
         {   /* every character is open on the port (front.c num_chars_selectable_mp) */

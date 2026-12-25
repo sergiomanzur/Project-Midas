@@ -8,6 +8,11 @@
 #include "objective_status.h"
 #include "player.h"
 #include "random.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondview.h"
+#include "dyn.h"
+#include "othermodemicrocode.h"
+#include "port_game.h"
 
 
 #ifndef VERSION_EU
@@ -27,6 +32,12 @@
 s32 SHATTERED_WINDOW_PIECES_BUFFER_LEN;
 //CODE.bss:8007A164
 s_shattered_window_piece* ptr_shattered_window_pieces;
+/* Port: 0 only once an update pass found no live shard (active > 0) and none
+ * spawned since; update_broken_windows and glassRenderShards then skip their
+ * scan of the (mostly empty) shard buffer. Set by the one writer that makes a
+ * shard live and by the buffer's init/cleanup (alloc_window_pieces.c,
+ * cleanwindowpieces.c). */
+s32 g_PortShardsLive = 1;
 //CODE.bss:8007A168
 u32 dword_CODE_bss_8007A168;
 //CODE.bss:8007A16C
@@ -156,6 +167,7 @@ void glassCreateShard(coord3d* pos, f32 rotX, f32 shard_size)
     u8 alpha; // Shard opacity
 
     ptr_shattered_window_pieces[g_NextShardNum].active = 1;
+    g_PortShardsLive = 1;
     ptr_shattered_window_pieces[g_NextShardNum].pos.x = pos->x;
     ptr_shattered_window_pieces[g_NextShardNum].pos.y = pos->y;
     ptr_shattered_window_pieces[g_NextShardNum].pos.z = pos->z;
@@ -229,6 +241,11 @@ void update_broken_windows(void) {
     } else {
         var_f0 = 15.0f;
     }
+    s32 live = 0;
+
+    if (!g_PortShardsLive) {
+        return;
+    }
     if (SHATTERED_WINDOW_PIECES_BUFFER_LEN > 0) {
         i = 0;
         do {
@@ -254,10 +271,12 @@ void update_broken_windows(void) {
                     ptr_shattered_window_pieces[i].pos.y > 30000.0f) {
                     ptr_shattered_window_pieces[i].active = 0;
                 }
+                live |= (ptr_shattered_window_pieces[i].active > 0);
             }
             i++;
         } while (i < SHATTERED_WINDOW_PIECES_BUFFER_LEN);
     }
+    g_PortShardsLive = live;
 }
 
 
@@ -269,6 +288,11 @@ Gfx *glassRenderShards(Gfx *gdl)
     Mtxf mtxf;
     s32 i;
     Mtx *mtx;
+    /* Shards step once per 60Hz field; at higher tick rates draw each one
+     * `phase` of the way to its next step (render only). */
+    f32 ph = portRenderFieldPhase();
+    coord3d drawpos;
+    coord3d drawrot;
 
     texSelect(&gdl, glassoverlayimage + 1, 2, 1, 2);
 
@@ -282,11 +306,18 @@ Gfx *glassRenderShards(Gfx *gdl)
 
     #define WINDOW_PIECE(_i) ((s_shattered_window_piece*)((u8*)ptr_shattered_window_pieces + ((_i) * sizeof(s_shattered_window_piece))))
 
-    for (i = 0; i < SHATTERED_WINDOW_PIECES_BUFFER_LEN; i++) {
+    /* no live shard: the scan below would draw nothing */
+    for (i = 0; i < (g_PortShardsLive ? SHATTERED_WINDOW_PIECES_BUFFER_LEN : 0); i++) {
         if (WINDOW_PIECE(i)->active > 0) {
             mtx = dynAllocateMatrix();
 
-            matrix_4x4_set_position_and_rotation_around_xyz(&WINDOW_PIECE(i)->pos, &WINDOW_PIECE(i)->rot, &mtxf);
+            drawpos.x = WINDOW_PIECE(i)->pos.x + WINDOW_PIECE(i)->velocity.x * ph;
+            drawpos.y = WINDOW_PIECE(i)->pos.y + WINDOW_PIECE(i)->velocity.y * ph;
+            drawpos.z = WINDOW_PIECE(i)->pos.z + WINDOW_PIECE(i)->velocity.z * ph;
+            drawrot.x = WINDOW_PIECE(i)->rot.x + WINDOW_PIECE(i)->angvel.x * ph;
+            drawrot.y = WINDOW_PIECE(i)->rot.y + WINDOW_PIECE(i)->angvel.y * ph;
+            drawrot.z = WINDOW_PIECE(i)->rot.z + WINDOW_PIECE(i)->angvel.z * ph;
+            matrix_4x4_set_position_and_rotation_around_xyz(&drawpos, &drawrot, &mtxf);
 
             mtxf.m[3][0] -= g_CurrentPlayer->current_model_pos.x;
             mtxf.m[3][1] -= g_CurrentPlayer->current_model_pos.y;

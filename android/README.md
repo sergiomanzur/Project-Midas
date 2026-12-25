@@ -15,8 +15,8 @@ emulator (the same LP64 code path as arm64). See "64-bit status" below.
 - JDK 17 (AGP 8.5.2 does not support JDK 25 as its launcher).
 - Android SDK platform 34 and build-tools 34.0.0.
 - NDK 26.2.11394342 and CMake 3.22.1 (both SDK-managed).
-- An SDL2 source checkout at `third_party/SDL2` (the native build worker's
-  `cmake/bootstrap-sdl2.sh` fetches the pinned revision). SDL is not vendored.
+- An SDL3 source checkout at `third_party/SDL3` (pinned 3.4.18;
+  `cmake/bootstrap-sdl3.sh` fetches the pinned revision). SDL is not vendored.
 - `android/local.properties` with `sdk.dir=...` (ignored by git).
 
 Gradle is pinned to 8.7 through the wrapper, and AGP to 8.5.2. The default
@@ -35,12 +35,12 @@ made v1.0.1 uninstallable on 64-bit-only phones
 (`INSTALL_FAILED_NO_MATCHING_ABIS`: "App not installed" / "app is not
 compatible").
 
-The game and SDL2 both come from the root `CMakeLists.txt`, and `GE_VIDEO=ON`
+The game and SDL3 both come from the root `CMakeLists.txt`, and `GE_VIDEO=ON`
 is set by `app/build.gradle`. `midasAbis` only selects the Gradle/CMake ABI; it
 does not add a second ABI flag.
 
 The APK ships only the small runtime text tables and notices (controller
-mappings, `Data/README`, `Mods/README`, shader list, ini help, license and
+mappings, `Data/README`, shader list, ini help, license and
 third-party notices). `GameData` copies them into `getFilesDir()` before native
 entry and uses a SHA-256 manifest to keep user-edited copies across updates. No
 ROM, save, or `midas.ini` is packaged. On first native entry the shell adds

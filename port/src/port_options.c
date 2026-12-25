@@ -23,17 +23,17 @@
  * IN PLACE (portIniWriteStrs, video.c) - only those keys change.
  */
 #include <stdio.h>
+#include "port_util.h"
 #include <stdlib.h> /* atexit: portOptSaveHold's quit-time flush */
 #include <string.h>
 #include <ultra64.h>
+#include "port_input.h"
+#include "port_joyport.h"
+#include "port_options.h"
 
 /* strong on the owning side, weak no-op in libultra_shim.c */
 extern s32 portVideoOptionGet(const char *key, s32 *out);
 extern s32 portVideoOptionSet(const char *key, s32 value);
-extern s32 portInputOptionGet(const char *key, s32 *out);
-extern s32 portInputOptionSet(const char *key, s32 value);
-extern s32 portJoyPortOptionGet(const char *key, s32 *out);
-extern s32 portJoyPortOptionSet(const char *key, s32 value);
 extern s32 portIniWriteStrs(const char *section, const char *const *keys, const char *const *vals, s32 n);
 
 enum {
@@ -58,7 +58,8 @@ enum {
     KIND_ENUM,
     KIND_INT,
     KIND_TENTHS,
-    KIND_PCT      /* raw units on the owning side + in the ini; shown and stepped as a percent of `base` */
+    KIND_PCT,     /* raw units on the owning side + in the ini; shown and stepped as a percent of `base` */
+    KIND_HUNDREDTHS /* like KIND_TENTHS in hundredths: 0.25 steps (mouse sensitivity, Murk 2026-11-01) */
 };
 
 struct PortOpt {
@@ -93,12 +94,23 @@ static const s32 sDisplayModeVals[] = { 0, 1, 2 };
 static const char *const sDisplayModeText[] = { "Windowed\n", "Borderless\n", "Fullscreen\n" };
 static const char *const sDisplayModeIni[]  = { "windowed", "fullscreen", "exclusive" };
 
+/* [display] outro_hold, ms */
+static const s32 sOutroHoldVals[] = { 0, 500, 1000, 1500 };
+static const char *const sOutroHoldText[] = { "OFF\n", "0.5s\n", "1s\n", "1.5s\n" };
+
+/* [input] mouse_accel */
+static const s32 sMouseAccelVals[] = { 0, 1, 2, 3 };
+static const char *const sMouseAccelText[] = { "OFF\n", "Low\n", "Medium\n", "High\n" };
+
 static const s32 sAnisoVals[] = { 0, 2, 4, 8, 16 };
 static const char *const sAnisoText[] = { "OFF\n", "2x\n", "4x\n", "8x\n", "16x\n" };
 
 /* [display] msaa: 1 = off, not 0 - that is the ini's own spelling and the
  * launcher's, and changing it would break every existing file. */
 static const s32 sMsaaVals[] = { 1, 2, 4, 8 };
+static const char *const sHudScaleText[] = { "Normal\n", "High\n" };
+/* weapon_fov: off = the gun follows the view FOV (vanilla), on = the default FOV */
+static const char *const sWeaponFovText[] = { "Match View\n", "Default\n" };
 static const char *const sMsaaText[] = { "OFF\n", "2x\n", "4x\n", "8x\n" };
 
 /* -1 = "hardware": the N64's own frame pacing on the 60 Hz sim (tickhz=hw in the ini) */
@@ -129,7 +141,13 @@ static const char *const sAimControlText[] = { "Hold\n", "Toggle\n" };
 /* health_wide: a separate 4:3 / Wide setting for the health / armour arcs, so
  * ammo and messages can sit at the screen edges while health stays centred
  * (options.c healthAnchorsToEdges) */
+/* Language: Rare's text banks from the ROM (L*E or L*J), applied at the next launch */
+
 static const s32 sHealthWideVals[] = { 0, 1 };
+/* Names above players: off, everyone, or only whoever leads (Murk 2026-11-21: "a Leader option ...
+ * if leader is too long, 1st is fine") */
+static const s32 sOverheadNamesVals[] = { 0, 1, 2, 3 };
+static const char *const sOverheadNamesText[] = { "Off\n", "On\n", "1st\n", "Team\n" };   /* Team (Murk 2026-12-13): team mates only */
 static const char *const sHealthWideText[] = { "4:3\n", "Wide\n" };
 
 /* Deadzones and the trigger point (Murk 2026-10-15): 0 to 10% in ones, then to
@@ -142,7 +160,7 @@ static const s32 sDeadzoneVals[] = {
 };
 static const s32 sTriggerVals[] = {
     0, 328, 655, 983, 1311, 1638, 1966, 2294, 2621, 2949,
-    3277, 4915, 6553, 8192, 9830, 11468, 13107, 14745, 16384
+    3276, 4915, 6553, 8192, 9830, 11468, 13107, 14745, 16384   /* 3276 = the shipped default (input_pc.c s_OptTrigThreshold): it must be a row */
 };
 static const char *const sPctText[] = {
     "0%\n", "1%\n", "2%\n", "3%\n", "4%\n", "5%\n", "6%\n", "7%\n", "8%\n", "9%\n",
@@ -160,6 +178,39 @@ static const char *const sStickSensText[] = {
     "1.5\n", "1.6\n", "1.7\n", "1.8\n", "1.9\n", "2.0\n", "2.1\n", "2.2\n", "2.3\n", "2.4\n",
     "2.5\n", "2.6\n", "2.7\n", "2.8\n", "2.9\n", "3.0\n"
 };
+/* PAD EXTRAS (input_pc.c): padN_led and padN_touchpad, spelled as the ini spells them */
+static const s32 sPadLedVals[] = { 1, 0, 2, 3 };
+static const char *const sPadLedText[] = { "Player Color\n", "Off\n", "Health\n", "Custom Color\n" };
+static const char *const sPadLedIni[]  = { "auto", "off", "health", "custom" };
+/* padN_led_color (input_pc.c sPadLedColorNames) */
+static const s32 sLedColorVals[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+static const char *const sLedColorText[] = { "Blue\n", "Red\n", "Green\n", "Yellow\n", "White\n", "Purple\n", "Cyan\n", "Orange\n", "Pink\n" };
+static const char *const sLedColorIni[]  = { "blue", "red", "green", "yellow", "white", "purple", "cyan", "orange", "pink" };
+static const s32 sTouchVals[] = { 0, 1, 2 };
+static const char *const sTouchText[] = { "Off\n", "Look\n", "Cursor\n" };
+static const char *const sTouchIni[]  = { "off", "look", "cursor" };
+/* [display] vsync (video.c videoSwapInterval) and renderer */
+static const s32 sVsyncVals[] = { 0, 1, 2, 3 };
+static const char *const sVsyncText[] = { "Off\n", "On\n", "Adaptive\n", "VRR (G-Sync / FreeSync)\n" };
+static const s32 sRendererVals[] = { 0, 1 };
+static const char *const sRendererText[] = { "OpenGL\n", "Vulkan / Metal\n" };
+static const char *const sRendererIni[]  = { "gl", "gpu" };
+/* padN_gyro / padN_gyro_space (input_pc.c sGyroModeNames / sGyroSpaceNames) */
+static const s32 sGyroVals[] = { 0, 1, 2, 3 };
+/* mine_switch_on_trigger (joy_port.c): 0 = Rare's switch to the detonator, 1 = on the next trigger press */
+static const char *const sMineSwitchText[] = { "Stock\n", "On Trigger\n" };
+/* fix_body_height / mpcheat_fix_body_height as PLAYER FLOOR SNAP (Murk 2026-12-18: "Rename Player
+ * Floor Snap and default it to ON, since ON is vanilla function"): the stored 0 - Rare's bodies on
+ * the floor, the default - reads ON; 1, the bodies at their real height, reads OFF. Shown like
+ * any toggle (Murk 2026-12-18: "OFF is not capitalised and ON should be RED"): what READS on is
+ * red (portOptToggleShownOn). Keys, ini values and the match rule's bit are unchanged. */
+static const char *const sFloorSnapText[] = { "ON\n", "OFF\n" };
+static const char *const sGyroText[] = { "Off\n", "Always\n", "While Aiming\n", "Hold Button\n" };
+static const char *const sGyroIni[]  = { "off", "always", "aim", "hold" };
+static const s32 sGyroSpaceVals[] = { 0, 1 };
+static const char *const sGyroSpaceText[] = { "Turn (Yaw)\n", "Pad Local\n" };
+static const char *const sGyroSpaceIni[]  = { "yaw", "local" };
+
 /* the ini spelling: stick_scale is a float there (1.0), never the tenths */
 static const char *const sStickSensIni[] = {
     "0.5", "0.6", "0.7", "0.8", "0.9", "1.0", "1.1", "1.2", "1.3", "1.4",
@@ -167,11 +218,9 @@ static const char *const sStickSensIni[] = {
     "2.5", "2.6", "2.7", "2.8", "2.9", "3.0"
 };
 
-
 /* Simulant difficulty: mpbots.c ModMpBotDifficulty, Very Easy to Extreme */
 static const s32 sBotDiffVals[] = { 0, 1, 2, 3, 4, 5 };
 static const char *const sBotDiffText[] = { "Very Easy\n", "Easy\n", "Normal\n", "Hard\n", "Very Hard\n", "Extreme\n" };
-
 
 /* Camera: first person, or one of three third-person cameras (src/game/thirdperson.c) */
 static const s32 sCameraVals[] = { 0, 1, 2, 3 };
@@ -184,6 +233,30 @@ static const char *const sCameraText[] = { "First Person\n", "Third Person Close
 #define ENUMR(key, sec, label, cat, vals, text, ini)  { key, sec, label, cat, KIND_ENUM, (s32)(sizeof(vals) / sizeof(vals[0])), 0, 1, "", 0, vals, text, ini }
 #define INTR(key, sec, label, cat, lo, hi, st, suf)   { key, sec, label, cat, KIND_INT, lo, hi, st, suf, 0, NULL, NULL, NULL }
 #define TENTHS(key, sec, label, cat, lo, hi, st)      { key, sec, label, cat, KIND_TENTHS, lo, hi, st, "", 0, NULL, NULL, NULL }
+#define HUNDREDTHS(key, sec, label, cat, lo, hi, st)  { key, sec, label, cat, KIND_HUNDREDTHS, lo, hi, st, "", 0, NULL, NULL, NULL }
+
+/* A hundredths value as text: 2.25, and 2.5 / 3.0 rather than 2.50 / 3.00.
+ * `nl` adds the row text's line break. */
+static void optHundredthsText(char *buf, size_t n, s32 v, const char *suffix, s32 nl)
+{
+    const s32 a = (v < 0) ? -v : v;
+
+    if ((a % 100) % 10 == 0)
+    {
+        snprintf(buf, n, "%s%d.%d%s%s", v < 0 ? "-" : "", a / 100, (a % 100) / 10, suffix, nl ? "\n" : "");
+    }
+    else
+    {
+        snprintf(buf, n, "%s%d.%02d%s%s", v < 0 ? "-" : "", a / 100, a % 100, suffix, nl ? "\n" : "");
+    }
+}
+/* A tenths value as text: 2.5, -0.3. */
+static void optTenthsText(char *buf, size_t n, s32 v, const char *suffix, s32 nl)
+{
+    const s32 a = (v < 0) ? -v : v;
+
+    snprintf(buf, n, "%s%d.%d%s%s", v < 0 ? "-" : "", a / 10, a % 10, suffix, nl ? "\n" : "");
+}
 #define PCT(key, sec, label, cat, lo, hi, st, base)   { key, sec, label, cat, KIND_PCT, lo, hi, st, "%", base, NULL, NULL, NULL }
 /* an enum over raw units shown as a percent of `base`: an off-list value reads as its percent */
 #define ENUMP(key, sec, label, cat, vals, text, base) { key, sec, label, cat, KIND_ENUM, (s32)(sizeof(vals) / sizeof(vals[0])), 0, 1, "%", base, vals, text, NULL }
@@ -192,12 +265,18 @@ static const struct PortOpt sOpts[] = {
     /* display - [display], video.c */
     ENUMR ("fullscreen",    "[display]", "Display Mode\n",    PORTOPT_CAT_DISPLAY, sDisplayModeVals, sDisplayModeText, sDisplayModeIni),
     ENUMR ("widescreen",    "[display]", "Widescreen\n",      PORTOPT_CAT_DISPLAY, sWideVals, sWideText, NULL),
-    TOGGLE("vsync",         "[display]", "VSync\n",           PORTOPT_CAT_DISPLAY),
+    ENUMR ("vsync",         "[display]", "VSync\n",           PORTOPT_CAT_DISPLAY, sVsyncVals, sVsyncText, NULL),
+    /* SDL_GPU builds only (video.c answers them under GE_GPU); both take
+     * effect at the next start, which the label says */
+    ENUMR ("renderer",      "[display]", "Renderer (restart)\n", PORTOPT_CAT_DISPLAY, sRendererVals, sRendererText, sRendererIni),
+    TOGGLE("hdr",           "[display]", "HDR (restart)\n",   PORTOPT_CAT_DISPLAY),
+    INTR  ("hdr_paper_white", "[display]", "HDR Brightness\n", PORTOPT_CAT_DISPLAY, 80, 500, 10, " nits"),
     ENUMR ("maxfps",        "[display]", "Max FPS\n",         PORTOPT_CAT_DISPLAY, sMaxFpsVals, sMaxFpsText, NULL),
     ENUMR ("filtering",     "[display]", "Texture Filter\n",  PORTOPT_CAT_DISPLAY, sFilterVals, sFilterText, sFilterIni),
     ENUMR ("anisotropy",    "[display]", "Anisotropy\n",      PORTOPT_CAT_DISPLAY, sAnisoVals, sAnisoText, NULL),
     ENUMR ("msaa",          "[display]", "MSAA\n",            PORTOPT_CAT_DISPLAY, sMsaaVals, sMsaaText, NULL),
     TOGGLE("filter_2d",     "[display]", "2D Filtering\n",    PORTOPT_CAT_DISPLAY),
+    TOGGLE("hd_font",       "[display]", "HD Font\n",         PORTOPT_CAT_DISPLAY),   /* port_fonts.c */
     TOGGLE("high_lod",      "[display]", "High Detail\n",     PORTOPT_CAT_DISPLAY),
     ENUMR ("low_res",       "[display]", "3D Resolution\n",   PORTOPT_CAT_DISPLAY, sLowResVals, sLowResText, NULL),
     TOGGLE("mipmaps",       "[display]", "Mipmaps\n",         PORTOPT_CAT_DISPLAY),
@@ -218,11 +297,15 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("classic_hitches",  "[display]", "Load Hitches\n",   PORTOPT_CAT_DISPLAY),
     TOGGLE("classic_n64aa",    "[display]", "N64 AA\n",         PORTOPT_CAT_DISPLAY),
     TOGGLE("classic_composite", "[display]", "Composite Video\n", PORTOPT_CAT_DISPLAY),
+    TOGGLE("classic_mono",     "[display]", "Mono Effects\n",   PORTOPT_CAT_DISPLAY),   /* sound effects centred; music stays stereo */
     /* Horizontal FOV on a 16:9 picture; 90 is vanilla's 60 vertical (really
      * 91.5, rounded to sit on the grid). The older ini keys hfov= (4:3) and
      * fov= (vertical) are still read (video.c "hfov_wide"). */
     INTR  ("hfov_wide",     "[display]", "Field of View\n",   PORTOPT_CAT_DISPLAY, 70, 140, 5, ""),
-    /* show_fps is ini-only now - video.c still reads the key */
+    /* the gun and hands at the default FOV whatever the view's (murkantor/Project-Midas#10) */
+    TOGGLET("weapon_fov",   "[display]", "Weapon FOV\n",      PORTOPT_CAT_DISPLAY, sWeaponFovText),
+    /* show_fps: HUD page, both menus (murkantor/Project-Midas#43) */
+    TOGGLE("show_fps",      "[display]", "FPS Counter\n",     PORTOPT_CAT_GAMEPLAY),
     /* mission_timer lives on the gameplay page: the display page is full
      * at PORTOPT_ROWS_MAX 13 */
     TOGGLE("mission_timer", "[display]", "Mission Timer\n",   PORTOPT_CAT_GAMEPLAY),
@@ -231,12 +314,14 @@ static const struct PortOpt sOpts[] = {
     ENUMR("health_wide",        "[display]", "Health\n",             PORTOPT_CAT_GAMEPLAY, sHealthWideVals, sHealthWideText, NULL),
     /* the folder's HUD row: Rare's ratio option, same as the watch's "hud" row */
     ENUMR("hud_wide",           "[display]", "HUD\n",                PORTOPT_CAT_GAMEPLAY, sHealthWideVals, sHealthWideText, NULL),
+    /* HUD Scale: the in-game HUD on a 640x480 canvas, half size (options.c portHudScaleBegin) */
+    TOGGLET("hud_scale",        "[display]", "HUD Scale\n",          PORTOPT_CAT_GAMEPLAY, sHudScaleText),
 
     /* gameplay - [display] keys too (that is where the parser + launcher keep them) */
     TOGGLE("scope_steady",       "[display]", "Steady Scope\n",       PORTOPT_CAT_GAMEPLAY),
     TOGGLE("distance_fading",    "[display]", "Distance Fading\n",    PORTOPT_CAT_GAMEPLAY),
     TOGGLE("fix_shootthrough",   "[display]", "Shoot-Through Fix\n",  PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("true_enemy_rockets", "[display]", "True Enemy Rockets\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("true_enemy_rockets", "[display]", "Enemy Rockets Fix\n", PORTOPT_CAT_GAMEPLAY),
     /* adzy (play as ssf character) is ini-only */
     TOGGLE("unlock_all",         "[display]", "Unlock All\n",         PORTOPT_CAT_GAMEPLAY),
     TOGGLE("always_crosshair",   "[display]", "Always Crosshair\n",   PORTOPT_CAT_GAMEPLAY),
@@ -244,42 +329,103 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("aim_lock",           "[display]", "Aim Lock\n",           PORTOPT_CAT_GAMEPLAY),
     TOGGLE("head_roll",          "[display]", "Stamina Sway\n",       PORTOPT_CAT_GAMEPLAY), /* replaces the inverted no_head_roll;
                                                                                               * formerly labelled "Head Roll" */
+    TOGGLE("random_blood",       "[display]", "Random Blood\n",       PORTOPT_CAT_GAMEPLAY),
+
     /* Multiplayer-only copies, used with two or more players and set on the MP Options sheet.
      * The first two split Rare's four-way MP "Aim" row into its two halves. */
     TOGGLE("mp_sight_on_screen", "[display]", "Sight on Screen\n",    PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_no_auto_aim",     "[display]", "No Auto Aim\n",        PORTOPT_CAT_GAMEPLAY), /* On = off for everyone, Off = per player */
     TOGGLE("mp_aim_lock",        "[display]", "Aim Lock\n",           PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_show_names",      "[display]", "Player Names\n",       PORTOPT_CAT_GAMEPLAY),
+    ENUMR("mp_overhead_names",   "[display]", "Overhead Names\n", PORTOPT_CAT_GAMEPLAY, sOverheadNamesVals, sOverheadNamesText, NULL),
+    TOGGLE("mp_radar_height",    "[display]", "Radar Height\n",       PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_3p_wide_top",     "[display]", "3P Wide Top\n", PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_always_crosshair","[display]", "Always Crosshair\n",   PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_fix_shootthrough","[display]", "Shoot-Through Fix\n",  PORTOPT_CAT_GAMEPLAY),
     /* port-added multiplayer options */
-    TOGGLE("mp_spawn_weapon",    "[display]", "Spawn with Weapon\n",  PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_spawn_weapon",    "[display]", "Start Armed\n",        PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_random_spawns",   "[display]", "Random Spawns\n",      PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_head_roll",       "[display]", "Stamina Sway\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_unlimited_explosions", "[display]", "Unlimited Explosions\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_unlimited_explosions", "[display]", "More Explosions\n", PORTOPT_CAT_GAMEPLAY),
     TOGGLE("mp_ltk_health",      "[display]", "LTK Health\n",         PORTOPT_CAT_GAMEPLAY), /* one-hit kills, any scenario */
     TOGGLE("mp_no_armor",        "[display]", "No Armor\n",           PORTOPT_CAT_GAMEPLAY), /* no body armour pickups */
     TOGGLE("mp_friendly_fire",   "[display]", "Friendly Fire\n",      PORTOPT_CAT_GAMEPLAY), /* team-mates can hurt each other */
-    ENUMR ("camera_view",        "[display]", "Camera\n",            PORTOPT_CAT_GAMEPLAY, sCameraVals, sCameraText, NULL),
+    ENUMR ("camera_view",        "[display]", "Camera\n",             PORTOPT_CAT_GAMEPLAY, sCameraVals, sCameraText, NULL),
     /* Simulants: computer players. Count 0 keeps the match human-only. */
-    INTR  ("mp_bots",            "[display]", "Simulants\n",        PORTOPT_CAT_GAMEPLAY, 0, 8, 1, ""),
-    ENUMR ("mp_bot_difficulty",  "[display]", "Simulant Skill\n",   PORTOPT_CAT_GAMEPLAY, sBotDiffVals, sBotDiffText, NULL),
-    TOGGLE("unlimited_explosions", "[display]", "Unlimited Explosions\n", PORTOPT_CAT_GAMEPLAY), /* Port Options; 100 live, not 6 */
+    INTR  ("mp_bots",            "[display]", "Simulants\n",          PORTOPT_CAT_GAMEPLAY, 0, 8, 1, ""),
+    ENUMR ("mp_bot_difficulty",  "[display]", "Simulant Skill\n",     PORTOPT_CAT_GAMEPLAY, sBotDiffVals, sBotDiffText, NULL),
+    TOGGLE("unlimited_explosions", "[display]", "More Explosions\n", PORTOPT_CAT_GAMEPLAY), /* Port Options; 100 live, not 6 */
+    TOGGLE("more_bullet_holes", "[display]", "More Bullet Holes\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: on = 1000 */
+    TOGGLE("pickup_any_pitch", "[display]", "Easy Pickups\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks, solo */
+    TOGGLE("more_guard_heads", "[display]", "More Guard Heads\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: on = 25 */
+    TOGGLE("cheat_hints",   "[display]", "Cheat Hints\n",     PORTOPT_CAT_GAMEPLAY), /* Tweaks */
+    TOGGLE("mp_char_hires", "[display]", "Hires MP Images\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: Characters/HD pictures */
+    TOGGLE("skip_intro", "[display]", "Skip Intro\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: legal screen -> the folders */
+    TOGGLE("difficulty_presets", "[display]", "LTK Difficulties\n", PORTOPT_CAT_GAMEPLAY), /* Tweaks: LTK / Dark LTK rows */
+    ENUMR ("outro_hold",    "[display]", "Outro Hold\n",      PORTOPT_CAT_GAMEPLAY, sOutroHoldVals, sOutroHoldText, NULL), /* Tweaks */
+    TOGGLE("gpu_sync",      "[display]", "GPU Sync\n",        PORTOPT_CAT_DISPLAY), /* Renderer */
+    TOGGLE("fix_xenia_time", "[display]", "Train Patch\n", PORTOPT_CAT_GAMEPLAY), /* Fixes */
+    TOGGLE("fix_cradle_trevelyan", "[display]", "Cradle Patch\n", PORTOPT_CAT_GAMEPLAY), /* Fixes; Wreck */
+    TOGGLET("fix_body_height", "[display]", "Player Floor Snap\n", PORTOPT_CAT_GAMEPLAY, sFloorSnapText), /* Fixes; Co-Op (bondview2.c); shown inverted */
     TOGGLE("mouse_auto_aim",     "[display]", "Mouse Auto Aim\n",     PORTOPT_CAT_GAMEPLAY), /* Port Options; off = a mouse player never gets
                                                                                               * Auto-Aim, whatever else says (video.c) */
     TOGGLE("watch_static",       "[display]", "Watch Static\n",       PORTOPT_CAT_GAMEPLAY), /* Port Options; the watch screen's static
                                                                                               * effect */
+    TOGGLE("fast_pause",         "[display]", "Fast Pause\n",         PORTOPT_CAT_GAMEPLAY), /* Port Options; the watch at Rare's top
+                                                                                              * speed, 1.7 */
+    TOGGLE("armor_hud",          "[display]", "Armor Pickup HUD\n",   PORTOPT_CAT_GAMEPLAY), /* HUD; the health / armour arcs show on a
+                                                                                              * body armour pickup, as on XBLA */
     /* multiplayer-only cheats, unlocked from the start and never applied in solo (lv.c);
      * renamed from Bond Invisible / Tiny Bond to Invisibility / Tiny Players */
-    TOGGLE("mp_invisibility",    "[display]", "Invisibility\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_dk_mode",         "[display]", "DK Mode\n",            PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_tiny_players",    "[display]", "Tiny Players\n",       PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_paintball",       "[display]", "Paintball Mode\n",     PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_no_radar",        "[display]", "No Radar\n",           PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_turbo_mode",      "[display]", "Turbo Mode\n",         PORTOPT_CAT_GAMEPLAY),
-    TOGGLE("mp_unlimited_ammo",  "[display]", "Unlimited Ammo\n",     PORTOPT_CAT_GAMEPLAY),
+    /* MULTIPLAYER CHEATS (port_mpcheats.c): every solo cheat, session only
+     * like the solo cheat menu - "[session]" is not in sSections, so
+     * portOptSave never writes them. The old mp_* cheat keys are gone. */
+    TOGGLE("mpcheat_invincibility", "[session]", "Invincibility\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_health", "[session]", "2x Health\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_armor", "[session]", "2x Armor\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_10x_health", "[session]", "10x Health\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_invisibility", "[session]", "Invisibility\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_all_guns", "[session]", "All Guns\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_max_ammo", "[session]", "Max Ammo\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_infinite_ammo", "[session]", "Infinite Ammo\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_extra_weapons", "[session]", "Extra Weapons\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_magnum", "[session]", "Magnum\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_laser", "[session]", "Laser\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_golden_gun", "[session]", "Golden Gun\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_silver_pp7", "[session]", "Silver PP7\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_gold_pp7", "[session]", "Gold PP7\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_rocket", "[session]", "2x Rocket Launcher\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_grenade", "[session]", "2x Grenade Launcher\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_rcp90", "[session]", "2x RC-P90\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_throw_knife", "[session]", "2x Throwing Knife\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_hunt_knife", "[session]", "2x Hunting Knife\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_2x_laser", "[session]", "2x Laser\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_sniper_rocket", "[session]", "Sniper and Rocket\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_dk_mode", "[session]", "DK Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_tiny", "[session]", "Tiny Players\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_paintball", "[session]", "Paintball Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_turbo", "[session]", "Turbo Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_no_radar", "[session]", "No Radar\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_fast_anim", "[session]", "Fast Animation\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slow_anim", "[session]", "Slow Animation\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_line_mode", "[session]", "Line Mode\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_enemy_rockets", "[session]", "Enemy Rockets\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_enemy_ff", "[session]", "Enemy Friendly Fire\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_unlock_doors", "[session]", "Unlock Doors\n", PORTOPT_CAT_GAMEPLAY),
+    /* slots only a cart names (port_mpcheats.c): the page shows the cart's string, never these */
+    TOGGLE("mpcheat_slot_1", "[session]", "Cheat 1\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_5", "[session]", "Cheat 5\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_6", "[session]", "Cheat 6\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_22", "[session]", "Cheat 22\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_slot_25", "[session]", "Cheat 25\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_cart_mirror", "[session]", "Mirrored\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_highlight", "[session]", "Highlight Teams\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLET("mpcheat_fix_body_height", "[session]", "Player Floor Snap\n", PORTOPT_CAT_GAMEPLAY, sFloorSnapText), /* Gameplay Options; a match rule; shown inverted */
+    TOGGLE("mpcheat_flag_weapon", "[session]", "Weapon Use\n", PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mpcheat_flag_home",   "[session]", "Flag Home on Death\n", PORTOPT_CAT_GAMEPLAY),   /* Game Limits' Flag Drop Off (menu_mpsetup.c); a match rule */   /* Game Limits (menu_mpsetup.c); a match rule */
     ENUMR("mp_hud_wide",         "[display]", "HUD Layout\n",         PORTOPT_CAT_GAMEPLAY, sHealthWideVals, sHealthWideText, NULL),
     TOGGLE("mp_pillarbox",       "[display]", "Pillarbox\n",          PORTOPT_CAT_GAMEPLAY),
+    TOGGLE("mp_player_windows",  "[display]", "Player Windows\n",     PORTOPT_CAT_GAMEPLAY), /* players 2..N each get their own window (video.c) */
     /* p1_ends_match is ini-only, default ON */
     /* Rare's six player options, global on the port (ini keys behind game_options_entries[0..5],
      * applied by options.c over every save-file load), worded like Rare's watch rows. */
@@ -298,9 +444,11 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("p1_hybrid",      "[input]", "P1 Hybrid Input\n", PORTOPT_CAT_MOUSE),
     /* mouse_mode is retired (direct mouse input only; the smoothed mode felt laggy);
      * the key is still parsed as a no-op. */
-    TENTHS("mouse_sens_x",   "[input]", "Sensitivity X\n",   PORTOPT_CAT_MOUSE, 5, 100, 5),
-    TENTHS("mouse_sens_y",   "[input]", "Sensitivity Y\n",   PORTOPT_CAT_MOUSE, 5, 100, 5),
+    /* 0.25 to 10.00 in 0.25 steps (input_pc.c's int bridge is in hundredths) */
+    HUNDREDTHS("mouse_sens_x", "[input]", "Sensitivity X\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
+    HUNDREDTHS("mouse_sens_y", "[input]", "Sensitivity Y\n",   PORTOPT_CAT_MOUSE, 25, 1000, 25),
     TENTHS("mouse_sens_aim", "[input]", "Aim Sensitivity\n", PORTOPT_CAT_MOUSE, 2, 30, 2),
+    ENUMR ("mouse_accel",   "[input]", "Acceleration\n",     PORTOPT_CAT_MOUSE, sMouseAccelVals, sMouseAccelText, NULL),
 
     /* controller - [input], input_pc.c + joy_port.c */
     /* twin_stick and right_stick_c were removed: the control style and pad layout rows cover them.
@@ -308,11 +456,13 @@ static const struct PortOpt sOpts[] = {
     /* pad1_swap_sticks is ini-only */
     ENUMP ("deadzone",          "[input]", "Move Deadzone\n",  PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
     ENUMP ("deadzone_look",     "[input]", "Look Deadzone\n",  PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
+    ENUMP ("deadzone_outer",    "[input]", "Outer Deadzone\n", PORTOPT_CAT_CONTROLLER, sDeadzoneVals, sPctText, 32768),
     ENUMP ("trigger_threshold", "[input]", "Trigger Point\n",  PORTOPT_CAT_CONTROLLER, sTriggerVals, sPctText, 32767),
     ENUMR ("stick_scale",       "[input]", "Stick Sensitivity\n", PORTOPT_CAT_CONTROLLER, sStickSensVals, sStickSensText, sStickSensIni),
     INTR  ("pads",              "[input]", "Controllers\n",    PORTOPT_CAT_CONTROLLER, 1, 4, 1, ""),
     TOGGLE("rumble",            "[input]", "Rumble\n",         PORTOPT_CAT_CONTROLLER),
     TOGGLE("detonate_use_reload","[input]", "Use+Rld Detonate\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLET("mine_switch_on_trigger", "[input]", "Mine Auto-Switch\n", PORTOPT_CAT_CONTROLLER, sMineSwitchText),
     TOGGLE("shoot_next_prev",   "[input]", "Shoot+Next = Prev\n", PORTOPT_CAT_CONTROLLER),
     /* no player number in the label: the row always applies to the selected pad */
     TOGGLE("pad1_gadget_switch","[input]", "Gadget Switch\n", PORTOPT_CAT_CONTROLLER),
@@ -326,6 +476,70 @@ static const struct PortOpt sOpts[] = {
     TOGGLE("pad2_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
     TOGGLE("pad3_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
     TOGGLE("pad4_lr_classic",   "[input]", "L+R Classic Mode\n", PORTOPT_CAT_CONTROLLER),
+    /* PAD EXTRAS (input_pc.c), per pad; the pages show a row only for a pad
+     * with the feature (portInputDeviceFeature). */
+    ENUMR ("pad1_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad2_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad3_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    ENUMR ("pad4_led",          "[input]", "Player Light\n", PORTOPT_CAT_CONTROLLER, sPadLedVals, sPadLedText, sPadLedIni),
+    INTR  ("pad1_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad2_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad3_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad4_trigger_rumble", "[input]", "Trigger Rumble\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    TOGGLE("pad1_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad2_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad3_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad4_adaptive_triggers", "[input]", "Adaptive Triggers\n", PORTOPT_CAT_CONTROLLER),
+    ENUMR ("pad1_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad2_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad3_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    ENUMR ("pad4_touchpad",     "[input]", "Touchpad\n", PORTOPT_CAT_CONTROLLER, sTouchVals, sTouchText, sTouchIni),
+    /* HAPTICS AND LIGHT (input_pc.c), per pad, shown for a pad with the
+     * feature: colour for Custom Colour, motor strength, DualSense resistance */
+    ENUMR ("pad1_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad2_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad3_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    ENUMR ("pad4_led_color",     "[input]", "Light Color\n", PORTOPT_CAT_CONTROLLER, sLedColorVals, sLedColorText, sLedColorIni),
+    INTR  ("pad1_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad2_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad3_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad4_rumble_strength", "[input]", "Rumble Strength\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5, "%"),
+    INTR  ("pad1_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad2_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad3_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    INTR  ("pad4_adaptive_strength", "[input]", "Trigger Resistance\n", PORTOPT_CAT_CONTROLLER, 0, 100, 10, "%"),
+    TENTHS("pad1_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad2_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad3_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    TENTHS("pad4_touch_sens",    "[input]", "Touchpad Speed\n", PORTOPT_CAT_CONTROLLER, 1, 50, 1),
+    /* GYRO (input_pc.c), per pad, on the Gyro page; a pad without a gyro shows
+     * none of them. The hold button is the gyro_hold bind, else the ini-only
+     * gyro_button token, else the Aim row;
+     * recentring is the gyro_recenter bind. */
+    ENUMR ("pad1_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad2_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad3_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    ENUMR ("pad4_gyro",          "[input]", "Gyro Aiming\n", PORTOPT_CAT_CONTROLLER, sGyroVals, sGyroText, sGyroIni),
+    TENTHS("pad1_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad2_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad3_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad4_gyro_sens_x",   "[input]", "Gyro Speed X\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad1_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad2_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad3_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TENTHS("pad4_gyro_sens_y",   "[input]", "Gyro Speed Y\n", PORTOPT_CAT_CONTROLLER, 1, 100, 1),
+    TOGGLE("pad1_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad2_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad3_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("pad4_gyro_invert_y", "[input]", "Gyro Invert Y\n", PORTOPT_CAT_CONTROLLER),
+    ENUMR ("pad1_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad2_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad3_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    ENUMR ("pad4_gyro_space",    "[input]", "Gyro Axis\n", PORTOPT_CAT_CONTROLLER, sGyroSpaceVals, sGyroSpaceText, sGyroSpaceIni),
+    TENTHS("pad1_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad2_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad3_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
+    TENTHS("pad4_gyro_deadzone", "[input]", "Gyro Deadzone\n", PORTOPT_CAT_CONTROLLER, 0, 100, 5),
     /* show_input is ini-only: a calibration readout, not a
      * player setting (the launcher still offers it) */
 
@@ -334,6 +548,20 @@ static const struct PortOpt sOpts[] = {
     INTR  ("music_volume",      "[display]", "Music Volume\n",  PORTOPT_CAT_AUDIO, 0, 100, 5, "%"),
     INTR  ("sfx_volume",        "[display]", "Sound Volume\n",  PORTOPT_CAT_AUDIO, 0, 100, 5, "%"),
     TOGGLE("stereo_pan",        "[display]", "Stereo Pan\n",    PORTOPT_CAT_AUDIO),
+    /* silence while the window has no focus (audio_pc.c); the volumes are untouched */
+    TOGGLE("mute_unfocused",    "[display]", "Mute in Background\n", PORTOPT_CAT_AUDIO),
+    /* the jingle a player's death starts in MP / Co-Op (bondview2.c); solo's is not this */
+    TOGGLE("mp_death_music",    "[display]", "MP Death Music\n", PORTOPT_CAT_AUDIO),
+    /* aim + down = crouch off (joy_port.c), General Control Options */
+    TOGGLE("no_aim_crouch",     "[input]", "No Aim+Dn Crouch\n", PORTOPT_CAT_CONTROLLER),
+    TOGGLE("cutscene_actions",  "[input]", "Cutscene Actions\n", PORTOPT_CAT_CONTROLLER),
+    /* pads while the window is unfocused (input_pc.c), General Control Options */
+    TOGGLE("background_input",  "[input]", "Background Input\n", PORTOPT_CAT_CONTROLLER),
+    /* SDL's Steam Controller driver (input_pc.c s_OptHidapiSteam): set before
+     * SDL opens pads, so it takes effect at the next start */
+    TOGGLE("hidapi_steam",      "[input]", "Steam Controller\n", PORTOPT_CAT_CONTROLLER),   /* from the next start (help line) */
+    /* the folder sheets' help box (front.c portSheetDrawHelp), Port Options */
+    TOGGLE("setting_help",      "[display]", "Setting Help\n", PORTOPT_CAT_GAMEPLAY),
 };
 
 #define PORTOPT_COUNT ((s32)(sizeof(sOpts) / sizeof(sOpts[0])))
@@ -345,16 +573,22 @@ void portOptSave(void);
 
 /* ---- bridges ------------------------------------------------------------ */
 
+/* port_mpcheats.c: the Multiplayer Cheats page ("[session]": never saved) */
+extern s32 portMpCheatOptionGet(const char *key, s32 *out);
+extern s32 portMpCheatOptionSet(const char *key, s32 v);
+
 static s32 optGet(const char *key, s32 *out)
 {
-    return portVideoOptionGet(key, out) || portInputOptionGet(key, out) || portJoyPortOptionGet(key, out);
+    return portVideoOptionGet(key, out) || portInputOptionGet(key, out) || portJoyPortOptionGet(key, out)
+        || portMpCheatOptionGet(key, out);
 }
 
 static void classicPartChanged(const char *key, s32 on);   /* "classic mode" below */
 
 static s32 optSet(const char *key, s32 v)
 {
-    if (portVideoOptionSet(key, v) || portInputOptionSet(key, v) || portJoyPortOptionSet(key, v))
+    if (portVideoOptionSet(key, v) || portInputOptionSet(key, v) || portJoyPortOptionSet(key, v)
+        || portMpCheatOptionSet(key, v))
     {
         classicPartChanged(key, v != 0);
         return 1;
@@ -363,6 +597,14 @@ static s32 optSet(const char *key, s32 v)
 }
 
 /** ENUM: list index of a value, -1 when the ini holds something off-list. */
+/* An enum row whose values are tenths and whose ini spelling is a decimal
+ * ("1.5" for 15: stick_scale). A value that is not one of its rows must still
+ * be written and parsed as tenths, not as a whole number. */
+static s32 enumIniTenths(const struct PortOpt *o)
+{
+    return o->kind == KIND_ENUM && o->iniText != NULL && o->min > 0 && strchr(o->iniText[0], '.') != NULL;
+}
+
 static s32 enumIndex(const struct PortOpt *o, s32 v)
 {
     s32 i;
@@ -467,22 +709,48 @@ const char *portOptLabel(s32 i)
     return sOpts[i].label;
 }
 
-/** 1 when the owning side answers for this key (a renderer is linked). */
+/** 1 when the owning side answers for this key (a renderer is linked). The
+ *  HDR rows also need an HDR display (gfx_sdl3.cpp portVideoHdrDisplay). */
 s32 portOptAvailable(s32 i)
 {
+    extern s32 portVideoHdrDisplay(void);   /* weak 0 without a window */
     s32 v;
 
     if (i < 0 || i >= PORTOPT_COUNT)
     {
         return 0;
     }
+    if ((strcmp(sOpts[i].key, "hdr") == 0 || strcmp(sOpts[i].key, "hdr_paper_white") == 0)
+        && !portVideoHdrDisplay())
+    {
+        return 0;
+    }
     return optGet(sOpts[i].key, &v);
+}
+
+/** 1 = an online test build (CMakeLists.txt GE_ONLINE_TEST), for the files that do not carry the
+ * define: front.c's scenario list leaves the mission scenarios out (Murk 2026-12-18: "remove
+ * Cooperative Mission from the scenario list") */
+s32 portOnlineTestBuild(void)
+{
+    return 0;
 }
 
 /** 1 = a plain on/off row, so a screen can colour it by its state. */
 s32 portOptIsToggle(s32 i)
 {
     return (i >= 0 && i < PORTOPT_COUNT) && (sOpts[i].kind == KIND_TOGGLE);
+}
+
+/** 1 = a toggle whose row READS on - what a screen draws red. A row shown inverted (Player Floor
+ * Snap: the stored 0 reads ON) answers by what it shows, not by what is stored. */
+s32 portOptToggleShownOn(s32 i)
+{
+    if (!portOptIsToggle(i))
+    {
+        return 0;
+    }
+    return (portOptGet(i) != 0) != (sOpts[i].valueText == sFloorSnapText);
 }
 
 s32 portOptGet(s32 i)
@@ -536,7 +804,10 @@ const char *portOptValueText(s32 i)
         }
         break;
     case KIND_TENTHS:
-        sprintf(sNum, "%s%d.%d%s\n", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10, o->suffix);
+        optTenthsText(sNum, sizeof(sNum), v, o->suffix, 1);
+        return sNum;
+    case KIND_HUNDREDTHS:
+        optHundredthsText(sNum, sizeof(sNum), v, o->suffix, 1);
         return sNum;
     case KIND_PCT:
         v = (v * 100 + o->base / 2) / o->base;
@@ -623,14 +894,24 @@ void portOptStep(s32 i, s32 dir)
 }
 
 /** ini spelling of a row's current value into buf; 0 when unreadable. */
+static s32 optIniTextV(const struct PortOpt *o, s32 v, char *buf, s32 len);
+
 static s32 optIniText(const struct PortOpt *o, char *buf, s32 len)
 {
-    s32 v, idx;
+    s32 v;
 
     if (!optGet(o->key, &v))
     {
         return 0;
     }
+    return optIniTextV(o, v, buf, len);
+}
+
+/** ...a given value as midas.ini spells it */
+static s32 optIniTextV(const struct PortOpt *o, s32 v, char *buf, s32 len)
+{
+    s32 idx;
+
     if (o->kind == KIND_ENUM && o->iniText != NULL)
     {
         idx = enumIndex(o, v);
@@ -640,9 +921,14 @@ static s32 optIniText(const struct PortOpt *o, char *buf, s32 len)
             return 1;
         }
     }
-    if (o->kind == KIND_TENTHS)
+    if (o->kind == KIND_TENTHS || enumIniTenths(o))
     {
-        snprintf(buf, len, "%s%d.%d", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10, (v < 0 ? -v : v) % 10);
+        optTenthsText(buf, len, v, "", 0);
+        return 1;
+    }
+    if (o->kind == KIND_HUNDREDTHS)
+    {
+        optHundredthsText(buf, len, v, "", 0);
         return 1;
     }
     snprintf(buf, len, "%d", v);
@@ -663,6 +949,7 @@ static s32 sSaveHold;
 void portOptSave(void)
 {
     static char bufs[PORTOPT_COUNT][24];
+    static s8 rowSec[PORTOPT_COUNT];   /* 1 + the row's index in sSections, -1 = a section that is never saved; 0 = not looked up yet */
     const char *keys[PORTOPT_COUNT];
     const char *vals[PORTOPT_COUNT];
     s32 sec, i, n;
@@ -672,12 +959,27 @@ void portOptSave(void)
         return;   /* a held analog ramp: one write when the stick is let go */
     }
 
+    if (rowSec[0] == 0)
+    {
+        for (i = 0; i < PORTOPT_COUNT; i++)
+        {
+            rowSec[i] = -1;
+            for (sec = 0; sec < (s32)(sizeof(sSections) / sizeof(sSections[0])); sec++)
+            {
+                if (strcmp(sOpts[i].section, sSections[sec]) == 0)
+                {
+                    rowSec[i] = (s8) (sec + 1);
+                    break;
+                }
+            }
+        }
+    }
     for (sec = 0; sec < (s32)(sizeof(sSections) / sizeof(sSections[0])); sec++)
     {
         n = 0;
         for (i = 0; i < PORTOPT_COUNT; i++)
         {
-            if (strcmp(sOpts[i].section, sSections[sec]) == 0 && optIniText(&sOpts[i], bufs[n], sizeof(bufs[n])))
+            if (rowSec[i] == sec + 1 && optIniText(&sOpts[i], bufs[n], sizeof(bufs[n])))
             {
                 keys[n] = sOpts[i].key;
                 vals[n] = bufs[n];
@@ -696,23 +998,6 @@ void portOptSave(void)
 /* The console addresses options by ini key and sets arbitrary values as text.
  * Everything below goes through the same optSet + portOptSave as the menus, so
  * both save identically. */
-
-static s32 optStrEqI(const char *a, const char *b)
-{
-    while (*a != '\0' && *b != '\0')
-    {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z') ca += 32;
-        if (cb >= 'A' && cb <= 'Z') cb += 32;
-        if (ca != cb)
-        {
-            return 0;
-        }
-        a++;
-        b++;
-    }
-    return *a == *b;
-}
 
 /** Row text compare that ignores the table's trailing newline and case. */
 static s32 optRowTextEqI(const char *rowText, const char *s)
@@ -744,13 +1029,13 @@ s32 portOptFind(const char *key)
     }
     /* hw_mipmaps is the mipmaps row's old name (video.c still loads it); map it to the row
      * so `set hw_mipmaps on` parses on/off properly instead of a raw ini write */
-    if (optStrEqI(key, "hw_mipmaps"))
+    if (portStrEqI(key, "hw_mipmaps"))
     {
         key = "mipmaps";
     }
     for (i = 0; i < PORTOPT_COUNT; i++)
     {
-        if (optStrEqI(sOpts[i].key, key))
+        if (portStrEqI(sOpts[i].key, key))
         {
             return i;
         }
@@ -829,6 +1114,10 @@ s32 portOptRangeText(s32 i, char *buf, s32 n)
     case KIND_TENTHS:
         snprintf(buf, n, "%d.%d..%d.%d", o->min / 10, o->min % 10, o->max / 10, o->max % 10);
         return 1;
+    case KIND_HUNDREDTHS:
+        snprintf(buf, n, "%d.%02d..%d.%02d step %d.%02d", o->min / 100, o->min % 100, o->max / 100, o->max % 100,
+                 o->step / 100, o->step % 100);
+        return 1;
     case KIND_PCT:
         snprintf(buf, n, "%d..%d%%", o->min, o->max);
         return 1;
@@ -836,6 +1125,58 @@ s32 portOptRangeText(s32 i, char *buf, s32 n)
         snprintf(buf, n, "%d..%d step %d", o->min, o->max, o->step);
         return 1;
     }
+}
+
+/** "2.25" -> 225 hundredths. 0 = not a number. Extra decimals are dropped. */
+static s32 optParseHundredths(const char *s, s32 *out)
+{
+    s32 sign = 1;
+    s32 whole = 0;
+    s32 frac = 0;
+    s32 fd = 0;
+    s32 digits = 0;
+
+    if (s == NULL || *s == '\0')
+    {
+        return 0;
+    }
+    if (*s == '-') { sign = -1; s++; }
+    else if (*s == '+') { s++; }
+    while (*s >= '0' && *s <= '9')
+    {
+        whole = whole * 10 + (*s - '0');
+        s++;
+        digits++;
+    }
+    if (*s == '.')
+    {
+        s++;
+        while (*s >= '0' && *s <= '9')
+        {
+            if (fd < 2)
+            {
+                frac = frac * 10 + (*s - '0');
+                fd++;
+            }
+            s++;
+            digits++;
+        }
+    }
+    if (digits == 0)
+    {
+        return 0;
+    }
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s != '\0')
+    {
+        return 0;
+    }
+    if (fd == 1)
+    {
+        frac *= 10;   /* "2.5" is 250 */
+    }
+    *out = sign * (whole * 100 + frac);
+    return 1;
 }
 
 /** "12", "-3", "2.5" -> tenths. 0 = not a number. */
@@ -919,13 +1260,13 @@ s32 portOptSetIni(s32 i, const char *text)
     switch (o->kind)
     {
     case KIND_TOGGLE:
-        if (optStrEqI(text, "on") || optStrEqI(text, "1") || optStrEqI(text, "true")
-            || optStrEqI(text, "yes"))
+        if (portStrEqI(text, "on") || portStrEqI(text, "1") || portStrEqI(text, "true")
+            || portStrEqI(text, "yes"))
         {
             v = 1;
         }
-        else if (optStrEqI(text, "off") || optStrEqI(text, "0") || optStrEqI(text, "false")
-                 || optStrEqI(text, "no"))
+        else if (portStrEqI(text, "off") || portStrEqI(text, "0") || portStrEqI(text, "false")
+                 || portStrEqI(text, "no"))
         {
             v = 0;
         }
@@ -938,7 +1279,7 @@ s32 portOptSetIni(s32 i, const char *text)
     case KIND_ENUM:
         for (k = 0; k < o->min; k++)
         {
-            if (o->iniText != NULL && optStrEqI(o->iniText[k], text))
+            if (o->iniText != NULL && portStrEqI(o->iniText[k], text))
             {
                 v = o->values[k];
                 goto have_value;
@@ -954,7 +1295,7 @@ s32 portOptSetIni(s32 i, const char *text)
         }
         for (k = 0; k < (s32)(sizeof(sEnumAliases) / sizeof(sEnumAliases[0])); k++)
         {
-            if (optStrEqI(sEnumAliases[k].key, o->key) && optStrEqI(sEnumAliases[k].text, text))
+            if (portStrEqI(sEnumAliases[k].key, o->key) && portStrEqI(sEnumAliases[k].text, text))
             {
                 v = sEnumAliases[k].value;
                 goto have_value;
@@ -964,11 +1305,25 @@ s32 portOptSetIni(s32 i, const char *text)
         {
             return 0;
         }
-        v /= 10; /* enums are whole numbers */
+        if (!enumIniTenths(o))
+        {
+            v /= 10; /* enums are whole numbers */
+        }
         break;
 
     case KIND_TENTHS:
         if (!optParseTenths(text, &v))
+        {
+            return 0;
+        }
+        if (v < o->min || v > o->max)
+        {
+            return 0;
+        }
+        break;
+
+    case KIND_HUNDREDTHS:
+        if (!optParseHundredths(text, &v))
         {
             return 0;
         }
@@ -1048,6 +1403,11 @@ static const char *rangeText(const struct PortOpt *o, s32 v)
     {
         sprintf(text, "%s%d.%d%s\n", v < 0 ? "-" : "", (v < 0 ? -v : v) / 10,
                 (v < 0 ? -v : v) % 10, o->suffix);
+        return text;
+    }
+    if (o->kind == KIND_HUNDREDTHS)
+    {
+        optHundredthsText(text, sizeof(text), v, o->suffix, 1);
         return text;
     }
     sprintf(text, "%d%s\n", v, o->suffix);
@@ -1453,6 +1813,10 @@ static void classicPartChanged(const char *key, s32 on)
     s32 p, i;
     s32 aa;
 
+    if (strncmp(key, "classic_", 8) != 0)
+    {
+        return;   /* every part key (sClassicPartKeys) starts with it: optSet calls this for every key */
+    }
     for (p = 0; p < PORTCLASSIC_COUNT; p++)
     {
         if (strcmp(key, sClassicPartKeys[p]) == 0)
@@ -1532,6 +1896,7 @@ void portClassicSetLive(s32 on)
     portOptSave();
 }
 
+
 /**
  * The classic_toggle key (default Tab): flips classic mode in play exactly as
  * the watch's Classic Mode row does, with no on-screen message.
@@ -1551,3 +1916,4 @@ void portClassicToggle(void)
         portClassicSetLive(now);
     }
 }
+

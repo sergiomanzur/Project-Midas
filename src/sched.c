@@ -191,12 +191,7 @@ void osScAddClient(OSSched *sc, OSScClient *c, OSMesgQueue *msgQ, OSScClient *ne
     mask = osSetIntMask(OS_IM_NONE);
 
     c->msgQ = msgQ;
-    /* PORT: the decomp wrote c[1].next = next here, one past a single
-     * OSScClient. On 64-bit the struct is 16 bytes, so that store lands in
-     * whatever .bss follows gfxClient (it clobbered os_scheduler.clientList,
-     * which stopped every retrace message). The list is a plain head insert;
-     * `next` is unused. */
-    (void) next;
+    c[1].next = next;
     c->next = sc->clientList;
     sc->clientList = c;
 
@@ -439,7 +434,7 @@ s32 __scTaskComplete(OSSched *sc, OSScTask *t)
 
 void __scAppendList(OSSched *sc, OSScTask *t) 
 {
-    long type = t->list.t.type;
+    s32 type = t->list.t.type;
     
     if (type == M_AUDTASK) {
         if (sc->audioListTail)

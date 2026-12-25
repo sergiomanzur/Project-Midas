@@ -11,9 +11,8 @@
 #include "player.h"
 #include "bondhead.h"
 #include "model.h"
-#ifndef TARGET_N64
+#include "port_game.h"
 #include "frametiming.h"   /* portAnimTicks / portLagStep: sub-field smoothing */
-#endif
 
 
 /**
@@ -88,7 +87,6 @@ void bheadUpdatePos(coord3d *vel)
         g_CurrentPlayer->resetheadpos = FALSE;
     }
 
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         /* Advance the head-position lag by the true frame delta so the walk
@@ -98,7 +96,6 @@ void bheadUpdatePos(coord3d *vel)
         portLagStep(&g_CurrentPlayer->headpossum.f[2], CURRENTPLAYERUPDATEHEADPOS_SCALE, vel->f[2], g_GlobalTimerDelta);
     }
     else
-#endif
     for (i = 0; i < g_ClockTimer; i++)
     {
         g_CurrentPlayer->headpossum.f[0] = ((CURRENTPLAYERUPDATEHEADPOS_SCALE * g_CurrentPlayer->headpossum.f[0]) + vel->f[0]);
@@ -129,7 +126,6 @@ void bheadUpdateRot(coord3d *lookvel, coord3d *upvel)
 		g_CurrentPlayer->resetheadrot = FALSE;
 	}
 
-#ifndef TARGET_N64
     if (portSmoothOn())
     {
         f32 d = g_CurrentPlayer->headdamp;
@@ -142,7 +138,6 @@ void bheadUpdateRot(coord3d *lookvel, coord3d *upvel)
         portLagStep(&g_CurrentPlayer->headupsum.f[2], d, upvel->f[2], g_GlobalTimerDelta);
     }
     else
-#endif
 	for (i = 0; i < g_ClockTimer; i++)
     {
 		g_CurrentPlayer->headlooksum.f[0] = g_CurrentPlayer->headdamp * g_CurrentPlayer->headlooksum.f[0] + lookvel->f[0];
@@ -242,7 +237,7 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
     lookvel = headLookDirection;
     upvel = headUpDirection;
 
-    abs_anim_speed = modelGetAbsAnimSpeed(GAITMODEL(g_CurrentPlayer));
+    abs_anim_speed = modelGetAbsAnimSpeed(&g_CurrentPlayer->model);
 
     if (g_CurrentPlayer->headanim == 0)
     {
@@ -280,39 +275,34 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
     g_CurrentPlayer->resetheadtick = FALSE;
 
     modelSetAnimMergingEnabled(0);
-#ifdef PORT_LP64
     /* Bond's head/walk animation advances by the true fractional delta
      * (portAnimTicks), so the bob and root motion below update every tick
      * rather than only on 60Hz field ticks; the divisor below follows the same
      * quantity. */
-    modelTickAnimF(GAITMODEL(g_CurrentPlayer), portAnimTicks(), 1);
-#else
-    modelTickAnim(GAITMODEL(g_CurrentPlayer), g_ClockTimer, 1);
-#endif
+    modelTickAnimF(&g_CurrentPlayer->model, portAnimTicks(), 1);
     modelSetAnimMergingEnabled((s32) isMergable);
 
-    subcalcpos(GAITMODEL(g_CurrentPlayer));
+    subcalcpos(&g_CurrentPlayer->model);
     matrix_4x4_set_identity(&sp40);
 
     renderData.basemtx = &sp40;
     renderData.mtxlist = &g_CurrentPlayer->bondheadmatrices[0];
 
-    subcalcmatrices(&renderData, GAITMODEL(g_CurrentPlayer));
+    subcalcmatrices(&renderData, &g_CurrentPlayer->model);
 
     g_CurrentPlayer->headbodyoffset.f[0] = g_CurrentPlayer->standbodyoffset.x;
     g_CurrentPlayer->headbodyoffset.f[1] = g_CurrentPlayer->standbodyoffset.y;
     g_CurrentPlayer->headbodyoffset.f[2] = g_CurrentPlayer->standbodyoffset.z;
 
-    getsuboffset(GAITMODEL(g_CurrentPlayer), (struct float3 *) &offset);
+    getsuboffset(&g_CurrentPlayer->model, (struct float3 *) &offset);
 
     offset.f[0] -= g_CurrentPlayer->bondheadmatrices[0].m[3][0];
     offset.f[2] -= g_CurrentPlayer->bondheadmatrices[0].m[3][2];
 
-    setsuboffset(GAITMODEL(g_CurrentPlayer), (coord3d *) &offset);
+    setsuboffset(&g_CurrentPlayer->model, (coord3d *) &offset);
 
     if (abs_anim_speed > 0.0f)
     {
-#ifndef TARGET_N64
         /* Forward root motion (m[3][2]) must be divided by the anim ticks that
          * produced it, while speedsideways already includes g_GlobalTimerDelta
          * and needs its own scaling, otherwise strafing runs at half speed at
@@ -336,16 +326,6 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
         {
             g_CurrentPlayer->bondheadmatrices[0].m[3][0] += speedsideways / g_GlobalTimerDelta;
         }
-#else
-        g_CurrentPlayer->bondheadmatrices[0].m[3][0] += speedsideways;
-        g_CurrentPlayer->bondheadmatrices[0].m[3][2] *= percent_speed;
-
-        if (g_ClockTimer > 0)
-        {
-            g_CurrentPlayer->bondheadmatrices[0].m[3][0] /= g_GlobalTimerDelta;
-            g_CurrentPlayer->bondheadmatrices[0].m[3][2] /= g_GlobalTimerDelta;
-        }
-#endif
 
         headpos.f[0] =   g_CurrentPlayer->bondheadmatrices[0].m[3][0] * g_CurrentPlayer->headamplitude;
         headpos.f[1] = ((g_CurrentPlayer->bondheadmatrices[0].m[3][1] - g_CurrentPlayer->standheight) * g_CurrentPlayer->headamplitude) + g_CurrentPlayer->standheight;
@@ -412,15 +392,12 @@ void bheadUpdate(f32 percent_speed, f32 speedsideways)
 #else
         bheadSetdamp(0.99f);
 #endif
-#ifndef TARGET_N64
         /* This idle branch is the running-fatigue head sway (random look/up
          * wobble that grows with bondbreathing); with midas.ini [display]
          * no_head_roll the idle head holds steady at its neutral values, still
          * eased through the damped filter so stopping doesn't snap. */
-        extern s32 portNoHeadRoll(void); /* video.c: midas.ini [display] no_head_roll; weak 0 headless */
 
         if (!portNoHeadRoll())
-#endif
         {
         g_CurrentPlayer->standfrac += (0.008333334f + (0.025000002f * bondviewGetBondBreathing())) * g_GlobalTimerDelta;
 
@@ -490,23 +467,23 @@ void bheadAdjustAnimation(f32 speed)
                 }
 
                 modelSetAnimation(
-                    GAITMODEL(g_CurrentPlayer),
+                    &g_CurrentPlayer->model,
                     // match hack: addu address backwards
-                    (struct ModelAnimation *) ((s32)g_BondMoveAnimationSetup[i].anim_id + (intptr_t)&ptr_animation_table->data),
+                    (struct ModelAnimation *) ((s32)g_BondMoveAnimationSetup[i].anim_id + (s32)&ptr_animation_table->data),
                     (s32) g_CurrentPlayer->animFlipFlag,
                     startframe,
                     0.5f,
                     12.0f);
 
-                modelSetAnimLooping(GAITMODEL(g_CurrentPlayer), g_BondMoveAnimationSetup[i].loopframe, 0.0f);
-                modelSetAnimEndFrame(GAITMODEL(g_CurrentPlayer), g_BondMoveAnimationSetup[i].endframe);
-                modelSetAnimFlipFunction(GAITMODEL(g_CurrentPlayer), bheadFlipAnimation);
+                modelSetAnimLooping(&g_CurrentPlayer->model, g_BondMoveAnimationSetup[i].loopframe, 0.0f);
+                modelSetAnimEndFrame(&g_CurrentPlayer->model, g_BondMoveAnimationSetup[i].endframe);
+                modelSetAnimFlipFunction(&g_CurrentPlayer->model, bheadFlipAnimation);
                 g_CurrentPlayer->headanim = i;
             }
 
             speed /= g_BondMoveAnimationSetup[i].speedMultiplier;
 
-            modelSetAnimSpeed(GAITMODEL(g_CurrentPlayer), speed * 0.5f, 0.0f);
+            modelSetAnimSpeed(&g_CurrentPlayer->model, speed * 0.5f, 0.0f);
             return;
         }
     }
@@ -524,7 +501,7 @@ void bheadAdjustAnimation(f32 speed)
  */
 void bheadStartDeathAnimation(struct ModelAnimation *animnum, s32 flip, f32 fstarttime, f32 speed)
 {
-    modelSetAnimation(GAITMODEL(g_CurrentPlayer), animnum, flip, fstarttime, speed * 0.5f, 12.0f);
+    modelSetAnimation(&g_CurrentPlayer->model, animnum, flip, fstarttime, speed * 0.5f, 12.0f);
     g_CurrentPlayer->headanim = -1;
 }
 
@@ -536,7 +513,7 @@ void bheadStartDeathAnimation(struct ModelAnimation *animnum, s32 flip, f32 fsta
  */
 void bheadSetSpeed(f32 speed)
 {
-    modelSetAnimSpeed(GAITMODEL(g_CurrentPlayer), speed * 0.5f, 0.0f);
+    modelSetAnimSpeed(&g_CurrentPlayer->model, speed * 0.5f, 0.0f);
 }
 
 
@@ -550,7 +527,7 @@ f32 bheadGetBreathingValue(void)
 	if (g_CurrentPlayer->headanim >= 0) {
         // bondviewGetBondBreathing() * (1/80) + (1/240)
 		f32 baseBreathing = bondviewGetBondBreathing() * 0.012500001f + 0.004166667f;
-		f32 animSpeed = modelGetAbsAnimSpeed(GAITMODEL(g_CurrentPlayer));
+		f32 animSpeed = modelGetAbsAnimSpeed(&g_CurrentPlayer->model);
 
 		if (animSpeed > 0) {
 			f32 calculatedBreathing = animSpeed / (g_BondMoveAnimationSetup[g_CurrentPlayer->headanim].endframe - g_BondMoveAnimationSetup[g_CurrentPlayer->headanim].loopframe);

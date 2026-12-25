@@ -39,12 +39,15 @@
 #include "game/player.h"
 #include "game/frametiming.h"
 #include "PR/R4300.h"
-#ifndef TARGET_N64
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "initactorpropstuff.h"
+#include "initgamedata.h"
+#include "objective_status.h"
+#include "port_game.h"
 #include <stdio.h> /* intro timing log */
 #include <stdlib.h>
-#endif
+#include "cartconst.h" /* the stage memory sizes this cart asks for */
 
-#ifndef TARGET_N64
 s32 portGunbarrelClampPhase(void); /* title.c: barrel-intro 30Hz-from-barrel-texture gate */
 u32 g_PortTicksAdmitted;           /* count of admitted sim ticks (title.c steps
                                     * its sequence on it) */
@@ -68,7 +71,6 @@ static s32 portTickClampTo60(void)
 
     return 0;
 }
-#endif
 
 /**
  * @file boss.c
@@ -244,28 +246,14 @@ void bossInitMainthreadData(void)
         g_CurentMMallocValue = (s32) (strtol(tokenFind(1, "-m"), 0, 0) << 0xa);
     }
 
-#ifdef TARGET_N64
-    start = (PHYS_TO_K0(osVirtualToPhysical(&_bssSegmentEnd)));
-    mempCheckMemflagTokens(start, ((u32)tlbmanageGetTlbAllocatedBlock() - (u32)start));
-#else
     /* PC: PHYS_TO_K0's OR-0x80000000 corrupts host pointers, and the arena
      * bounds were N64 memory-map arithmetic; use a plain host allocation. */
     {
-        extern void *portGetMempArena(u32 *outsize);
         u32 arenasize;
         start = portGetMempArena(&arenasize);
         mempCheckMemflagTokens(start, arenasize);
     }
-#endif
     mempResetBank(MEMPOOL_PERMANENT);
-#ifndef TARGET_N64
-    {   /* PORT: the US ROM carries both text bank sets; --lang jp on the
-         * command line picks Japanese (romdata.c romdataLanguageJp) */
-        extern s32 romdataLanguageJp(void);
-        extern s32 j_text_trigger;
-        j_text_trigger = romdataLanguageJp();
-    }
-#endif
     langInit();
     lvInit();
     bossInit();
@@ -354,9 +342,7 @@ void bossMainloop(void)
     s32 done;
     const unsigned char *tokenFindLevel;
     GFXMsg *localGfxFrameMsg; // sp 468
-#ifndef TARGET_N64
     u32 portStageLoadStart; /* when the stage load began (tickhz=hw load-time emulation) */
-#endif
     OSScMsg localGfxDoneMsg; // sp 436
     s32 stringIndex;
     s32 toggleFlag; // sp 428
@@ -373,7 +359,7 @@ void bossMainloop(void)
     u32 pendingGfx = 0;
     s32 freeGfx;
     s32 mainTickElapsed;
-    OSMesg rspReplyMsg;
+    OSMesg rspReplyMsg; /* a stack address: pointer-width on PC */
 
     u32 unused_stackpadding_[56];
 
@@ -422,7 +408,8 @@ void bossMainloop(void)
         {
             stringIndex = -1;
 
-            if (g_StageNum != LEVELID_TITLE && get_selected_num_players() >= 2)
+            /* Co-Op: a solo stage has no +400 entry anyway; say so */
+            if (g_StageNum != LEVELID_TITLE && get_selected_num_players() >= 2 && !portCoopActive())
             {
                 stringIndex = 0;
 
@@ -462,7 +449,21 @@ void bossMainloop(void)
                 }
             }
 
-            tokenSetString(memallocstringtable[stringIndex].string);
+            {   /* this cart's own string for the stage (cartconst.c): its sizes
+                 * raise the pools below; a stage only the cart lists takes it
+                 * whole (the compiled table ends in a NULL string) */
+                const char *cartstr = portStageMemSelect(g_StageNum, g_StageNum != LEVELID_TITLE && get_selected_num_players() >= 2 && !portCoopActive(),
+                                                         memallocstringtable[stringIndex].string);
+
+                if (memallocstringtable[stringIndex].string == NULL)
+                {
+                    tokenSetString(cartstr);
+                }
+                else
+                {
+                    tokenSetString(memallocstringtable[stringIndex].string);
+                }
+            }
         }
 
         mempResetBank(MEMPOOL_STAGE);
@@ -472,16 +473,19 @@ void bossMainloop(void)
             g_CurentMaMallocValue = (s32) (strtol(tokenFind(1, "-ma"), NULL, 0) * 1024);
         }
 
-#ifndef TARGET_N64
         // Double MEMA on PC to avoid blackout bugs
         g_CurentMaMallocValue *= 2;
-        if (sizeof(void *) == 8)
-        {
-            /* PORT: 64-bit Gfx commands are 16 bytes, so expanded room display lists are twice as
-             * large again; the room pool sized for 8-byte commands could not hold the level. */
-            g_CurentMaMallocValue *= 2;
+        g_CurentMaMallocValue = portStageMemFloor("-ma", g_CurentMaMallocValue);   /* the cart's, when larger (cartconst.c) */
+        {   /* GE_ORTHO map captures (harness_ortho.c) draw every room every
+             * frame: the usual heap thrashed (rooms loaded and evicted each
+             * frame - floors flickered in and out of the shots) */
+            extern s32 portOrthoActive(void);
+
+            if (portOrthoActive())
+            {
+                g_CurentMaMallocValue *= 32;   /* x8 held the arenas; Dam's 137 outdoor rooms needed more */
+            }
         }
-#endif
 
         memaReset(mempAllocBytesInBank(g_CurentMaMallocValue, MEMPOOL_STAGE), g_CurentMaMallocValue);
         reset_play_data_ptrs();
@@ -496,47 +500,19 @@ void bossMainloop(void)
             }
         }
 
-#ifndef TARGET_N64
-        { /* Debug breadcrumbs (GE_DUMP_BOND): a crash with a dead stack can't
-           * report itself, so the last crumb shows where it died. */
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            f32 v = (f32) g_StageNum;
-            ge_dbg_vec("BC boss:pre-viewports stage", &v, 1);
-        }
-#endif
         init_player_data_ptrs_construct_viewports(localSelectedNumPlayers);
         dynInitMemory();
         joyCheckStatusThreadSafe();
-#ifndef TARGET_N64
         {
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
             f32 v = (f32) g_StageNum;
             ge_dbg_vec("BC boss:pre-lvlStageLoad", &v, 1);
         }
         portStageLoadStart = osGetCount();
         {
-            extern void portHwLoadStageBegin(void);
             portHwLoadStageBegin(); /* tickhz=hw: the stage load's own load rates (frametiming.c) */
         }
-#endif
         lvlStageLoad(g_StageNum);
         {
-            /* PORT (arm64): the stage load leaves the gfx message queue's
-             * control block clobbered (its validCount/first/msgCount end up
-             * holding queue-shaped pointers). Rebuild it so the mission-start
-             * wait below receives retraces; the underlying overwrite is still
-             * to be found. */
-            if (gfxFrameMsgQ.validCount < 0 || gfxFrameMsgQ.validCount > gfxFrameMsgQ.msgCount ||
-                gfxFrameMsgQ.msgCount != 32 || gfxFrameMsgQ.msg == NULL ||
-                gfxFrameMsgQ.first < 0 || gfxFrameMsgQ.first >= gfxFrameMsgQ.msgCount)
-            {
-                osCreateMesgQueue(&gfxFrameMsgQ, &gfxFrameMsgBuf, 32);
-            }
-        }
-#ifndef TARGET_N64
-        {
-            extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-            extern void portDbgCheckWp(const char *tag);
             f32 v = (f32) g_StageNum;
             ge_dbg_vec("BC boss:post-lvlStageLoad", &v, 1);
             portDbgCheckWp("wp67 post-stageload");
@@ -545,8 +521,18 @@ void bossMainloop(void)
            * would have taken (portHwTakeStageLoadMs), here before
            * waitForNextFrame so the first tick measures the load the way the
            * N64's does. */
-            extern f32 portHwTakeStageLoadMs(void);
-            const f32 ms = portHwTakeStageLoadMs();
+            f32 ms = portHwTakeStageLoadMs();
+
+            {   /* OUTRO HOLD: after a mission's own end (AI_EndLevel), the
+                 * screen stays dark this long before the results, as the
+                 * N64's cart load did; the longer of the two holds */
+                const f32 outro = portOutroHoldTakeMs();
+
+                if (outro > ms)
+                {
+                    ms = outro;
+                }
+            }
 
             if (ms > 0.0f)
             {
@@ -565,7 +551,8 @@ void bossMainloop(void)
                 }
             }
         }
-#endif
+        portModeStageStart();   /* King of the Hill / Pad Intentions (game_modes.c) */
+        portSwopStageStart();   /* Swop'n'Pop (game_swop.c): every player in their own body */
         viInitBuffers();
         debmenuRefresh();
         waitForNextFrame();
@@ -584,20 +571,17 @@ void bossMainloop(void)
 
         while (g_MainStageNum < 0 || pendingGfx != 0)
         {
-            s32 recvRc = osRecvMesg(&gfxFrameMsgQ, (OSMesg *)&localGfxFrameMsg, OS_MESG_BLOCK);
-
-            if (recvRc != 0 || localGfxFrameMsg == NULL)
-            {
-                /* A blocking recv can give up when the pump had no message
-                 * ready (osRecvMesg pumps a bounded number of times). The
-                 * vanilla code assumes it always returns one. */
-                continue;
-            }
+            osRecvMesg(&gfxFrameMsgQ, (OSMesg *)&localGfxFrameMsg, OS_MESG_BLOCK);
 
             switch (localGfxFrameMsg->gen.type)
             {
                 case (OS_SC_RETRACE_MSG):
                 {
+                    if (pendingGfx == 0)
+                    {   /* SOFT RESET leaves from here: top of a frame, nothing
+                         * in flight, no port lock held (port/src/softreset.c) */
+                        portSoftResetPoint();
+                    }
 #ifdef DEBUG
     /* debug logging from simple.c, I think this requires #include <ultralog.h>
     * //    if (logging)
@@ -606,7 +590,6 @@ void bossMainloop(void)
 #endif
 
                     mainTickElapsed = (u32) (osGetCount() - copy_of_osgetcount_value_1);
-#ifndef TARGET_N64
                     /* Demo playback pacing: hold each tick until the vsync count
                      * recorded with its input block has elapsed, otherwise the
                      * replay fast-forwards at the PC's 60Hz tick rate. */
@@ -659,23 +642,17 @@ void bossMainloop(void)
                         }
                     }
                     else
-#endif
-#ifndef TARGET_N64
                     /* The admit gate (half a field minus slack) is scaled with the
                      * tick rate so high refresh rates don't randomly drop
                      * ticks; tickhz=60 keeps the vanilla constant and uncapped
                      * admits every retrace. */
                     if (mainTickElapsed < ((portTickHz() == 60) ? (u32) (MAIN_LOOP_TICK_INTERVAL)
                                                                 : portTickGateCounts()))
-#else
-                    if (mainTickElapsed < MAIN_LOOP_TICK_INTERVAL)
-#endif
                     {
                         // nothing to do.
                     }
                     else
                     {
-#ifndef TARGET_N64
                         g_PortTicksAdmitted++; /* the front-end builders step once per
                                                 * admitted tick */
                         if (!portTickClampTo60())
@@ -686,7 +663,6 @@ void bossMainloop(void)
                         { /* Always-on intro log: one line per gunbarrel mode change with
                            * wall time and held ticks since the barrel texture
                            * appeared (authored at 30 ticks/s). */
-                            extern u8 gunbarrel_mode;
                             static u8 lastmode = 0xFF;
                             static u32 t0;
                             static s32 ticks;
@@ -708,8 +684,11 @@ void bossMainloop(void)
                                 lastmode = 0xFF;
                             }
                         }
-#endif
-                        if (g_MainStageNum < 0 && pendingGfx < 2U)
+                        /* PORT: a soft reset waiting to leave (softreset.c) starts no new
+                         * frame - the reset point above needs none in flight, and with the
+                         * render thread a menu always has one (found 2026-12-18: a reset
+                         * asked for on the mission screen never left) */
+                        if (g_MainStageNum < 0 && pendingGfx < 2U && !portSoftResetPending())
                         {
                             if (get_is_ramrom_flag())
                             {
@@ -726,7 +705,9 @@ void bossMainloop(void)
                             joyConsumeSamplesWrapper();
                             permit_stderr(0);
 
+                            {
                             gdl = firstGdl = dynGetMasterDisplayList();
+                            }
 
 #ifdef DEBUGMENU
                             //ported from pd beta, official way to open debug menu
@@ -754,10 +735,12 @@ void bossMainloop(void)
                             lvlTick();
 
                             shuffle_player_ids();
+                            portCoopCutsceneOwnerFirst();   /* Co-Op cutscene: its owner's pass, alone */
 
-                            if (g_StageNum != LEVELID_TITLE)
+                            if (g_StageNum != LEVELID_TITLE
+                                )
                             {
-                                for (i = 0; i < getPlayerCount(); i++)
+                                for (i = 0; i < portPassPlayerCount(); i++)
                                 {
                                     set_cur_player(get_nth_player_from_shuffled(i));
 
@@ -770,13 +753,12 @@ void bossMainloop(void)
                                     lvlViewMoveTick();
                                 }
                             }
-
                             // Primary game rendering function.
                             gdl = lvlRender(gdl);
 
+
                             // Lets Visualise the Coverage Value used for Silhouette Anti-Aliasing (edges)
                             // (done on the VI), also produces a cool looking linemode - providing AA is working.
-#ifndef TARGET_N64
                             /* fast3d has no per-pixel coverage, so for line mode the
                              * renderer forces MSAA and recovers coverage in its
                              * N64 AA resolve (gfx_opengl.cpp vi_prog[2]); this
@@ -784,15 +766,10 @@ void bossMainloop(void)
                              * also reaches the menus. */
 #ifdef GE_VIDEO /* the headless build has no renderer */
                             {
-                                extern void gfx_set_line_mode(s32 on);
-
                                 gfx_set_line_mode(get_debug_VisCVG_flag());
                             }
 #endif
                             if (0)
-#else
-                            if (get_debug_VisCVG_flag())
-#endif
                             {
                                 gDPPipeSync(gdl++); // 0xe7000000, 0x00000000
                                 gDPSetCycleType(gdl++, G_CYC_1CYCLE); // 0xba001402, 0x00000000
@@ -816,14 +793,11 @@ void bossMainloop(void)
                                 gdl = debugmenuRender(gdl);
                             }
 
-#ifndef TARGET_N64
                             { /* Tilde console (docs/port/menu-overhaul-spec.md 7): drawn
                                * last so it covers every screen, and a no-op
                                * until opened or while fonts are unloaded. */
-                                extern Gfx *portConRender(Gfx *gdl);
                                 gdl = portConRender(gdl);
                             }
-#endif
                             gDPFullSync(gdl++); // 0xe9000000, 0x00000000
                             gSPEndDisplayList(gdl++); // 0xb8000000, 0x00000000
 
@@ -842,12 +816,9 @@ void bossMainloop(void)
                             }
 
                             freeGfx = dynGetFreeGfx2(gdl);
-#ifndef TARGET_N64
                             { /* GE_ROOM_AUDIT: frame-end dyn pool usage (dyn.c) */
-                                extern void portDynAuditFrameEnd(Gfx *gdlEnd);
                                 portDynAuditFrameEnd(gdl);
                             }
-#endif
                             dynSwapBuffers();
                             video_related_8();
 
@@ -875,7 +846,7 @@ void bossMainloop(void)
                                 indycommHostSendDump(taskGrabBuffer, (u8*)0x80000000, 0x400000);
                             }
 
-                            rspReplyMsg = (OSMesg) &localGfxDoneMsg;
+                            rspReplyMsg = (OSMesg)(&localGfxDoneMsg);
                             rspGfxTaskStart(firstGdl, gdl, 0, rspReplyMsg);
 
                             pendingGfx++;
@@ -902,6 +873,11 @@ void bossMainloop(void)
             }
         }
 
+        if (g_StageNum != LEVELID_TITLE)
+        {   /* the finished stage's objective verdicts, for the report the
+             * front end draws once the title stage has reused its memory */
+            portObjectiveSnapshot();
+        }
         lvlUnloadStageTextData();
         stop_demo_playback();
         mempNullNextEntryInBank(MEMPOOL_STAGE);
@@ -911,6 +887,10 @@ void bossMainloop(void)
         if(1);
 #endif
 
+        {   /* PORT: an arena's Mirrored version (front.c, level_mirror.c) */
+            extern s32 portMpStageVersionLevel(s32 level);
+            g_MainStageNum = portMpStageVersionLevel(g_MainStageNum);
+        }
         g_StageNum = g_MainStageNum;
         g_MainStageNum = LEVELID_NONE;
     }
@@ -961,13 +941,10 @@ void bossReturnTitleStage(void) {
     display_objective_status_text_on_status_change();
     objectivestatusDisableStatusDisplay();
 #endif
-#ifndef TARGET_N64
     { /* mission-end diagnostic (file.c portMissionEndLog): logs which gate
        * stopped a completed stage from being recorded */
-        extern void portMissionEndLog(s32 stage, s32 allcomplete);
         portMissionEndLog(bossGetStageNum(), objectiveIsAllComplete());
     }
-#endif
     if ((bossGetStageNum() != LEVELID_CUBA) && (objectiveIsAllComplete() != 0x0)) {
         end_of_mission_briefing();
     }

@@ -1,11 +1,10 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <memp.h>
-#ifndef TARGET_N64
 #include <stddef.h> /* offsetof - the weapon-alias contract pin */
 #include <stdio.h>  /* portLintSetup reports */
 #include <stdlib.h> /* malloc - portRestoreSetupRegion snapshots */
 #include <string.h>
-#endif
 #include "game/mp_weapon.h"
 #include "game/bondview_r.h"
 #include "bg.h"
@@ -35,8 +34,17 @@
 #ifdef GE_MODDED_CHEATS
 #include "mpbots.h"
 #include "front.h"
-#include "mprules.h"
 #endif
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "bondinv.h"
+#include "cheat.h"
+#include "deb_loadallmodels.h"
+#include "front.h"
+#include "initguards.h"
+#include "initunk_005520.h"
+#include "lv.h"
+#include "port_game.h"
+#include "harness_game.h"
 
 /**
  * EU .bss 0x80068480
@@ -44,7 +52,10 @@
 ITEM_IDS lastmpweaponnum;
 
 // redeclare with the element count so ARRAYCOUNT works in proplvreset2
-extern ItemModelFileRecord PitemZ_entries[341];
+#include "chrobjdata.h" /* PORT_PROP_RECORDS_CAP */
+extern s32 portOrthoActive(void);   /* harness_ortho.c: a GE_ORTHO map capture */
+extern s32 portCartArmourOff(void); /* cartconst.c: this cart's own "no body armour" option is on */
+extern ItemModelFileRecord PitemZ_entries[PORT_PROP_RECORDS_CAP];
 
 // forward declarations
 
@@ -133,10 +144,8 @@ void sub_GAME_7F001BD4(struct BoundPadRecord *pad, struct coord3d *arg1)
 /**
  * NTSC address 0x7F001D9C.
 */
-#ifndef TARGET_N64
 /* per-load counter for the "prop not positioned" diagnostic below */
 s32 g_PortNotPositioned;
-#endif
 
 void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
 {
@@ -169,7 +178,6 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
 
     modelLoad(spF0);
 
-#ifndef TARGET_N64
     /* PORT: a bad model id leaves a NULL header, which becomes model->obj ==
      * NULL and crashes setup functions like setupCctv that walk
      * obj->model->obj->Switches[0]. Skip the prop here instead so the stage
@@ -177,18 +185,16 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
     if (spF0 < 0 || spF0 >= (s32) (ARRAYCOUNT(PitemZ_entries) - 1) ||
         PitemZ_entries[spF0].header == NULL)
     {
-        extern int printf(const char *, ...);
         printf("ge: domakedefaultobj: prop %d has no model header (model id %d) - prop skipped\n",
                cmdindex + 1, spF0);
         return;
     }
-#endif
 
     sp78 = arg1->extrascale * 0.00390625f;
 
     arg1->damage = *(s32*)&arg1->damage / 65536.0f;
 
-    if (MP_RULES())
+    if (portRegimeCount() >= 2 && !portCoopActive())   /* Co-Op: solo objects stay down */
     {
         sp74 = 1;
 
@@ -236,22 +242,7 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
             }
 
             modelSetScale(arg1->model, arg1->model->scale * sp78);
-            /* PORT: a 64-bit layout break can hand back a pointer outside the
-             * prop pool; reparenting it faults. Only link real pool entries. */
-            if (chrpropIsPoolProp(var_v0) && chrpropIsPoolProp(sp6C->prop))
-            {
-                chrpropReparent(var_v0, sp6C->prop);
-            }
-            else
-            {
-                extern void portConLogf(const char *fmt, ...);
-                static s32 said;
-                if (!said) {
-                    said = 1;
-                    portConLogf("ge: domakedefaultobj: bogus prop %p (obj %d) - not reparented\n",
-                            (void *) var_v0, (s32) arg1->obj);
-                }
-            }
+            chrpropReparent(var_v0, sp6C->prop);
         }
         #ifdef DEBUG
         else
@@ -503,6 +494,14 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
                 }
             }
 
+            if (arg1->model == NULL)
+            {
+                /* PORT: objInit found no free prop (MAX_PROPS) and made no
+                 * model - skip the object rather than fault on it */
+                printf("ge: domakedefaultobj: object %d (%s) got no prop - skipped (MAX_PROPS %d)\n",
+                       cmdindex + 1, PitemZ_entries[spF0].filename, MAX_PROPS);
+                return;
+            }
             modelSetScale(arg1->model, arg1->model->scale * sp78);
             matrix_scalar_multiply(arg1->model->scale, sp8C.m[0]);
 
@@ -524,7 +523,7 @@ void domakedefaultobj(s32 arg0, ObjectRecord *arg1, s32 cmdindex)
         {
             osSyncPrintf("domakedefaultobj: prop obj number %d not reset!\n",cmdindex + 1);
         }
-        #elif !defined(TARGET_N64)
+        #else
         else
         {
             /* PORT: retail only logs this in DEBUG, but on PC it predicts a
@@ -601,35 +600,6 @@ void weaponAssignToHome(s32 arg0, WeaponObjRecord* weapon, s32 cmdindex)
                 }
             }
 
-#ifdef PORT_LP64
-            extern s32 g_portSetupFromRom;
-            extern s32 g_portPropdefsHost;
-            if (g_portSetupFromRom && !g_portPropdefsHost)
-            {
-                /* PORT: the setup record is the 0x88-byte N64 layout (prop/model/mtx/... are
-                 * 4-byte words), but WeaponObjRecord is the wider host struct, so weaponnum
-                 * read as 0 (ITEM_UNARMED) and guards could not fire. Rebuild a host record
-                 * in a weapon slot from the wire fields. */
-                extern WeaponObjRecord blank_08_object_preset_1;
-                extern WeaponObjRecord *weaponCreate(bool musthaveprop, bool musthavemodel, ModelFileHeader *modeldef);
-                const u8 *raw = (const u8 *) weapon;
-                WeaponObjRecord *h = weaponCreate(FALSE, FALSE, NULL);
-
-                if (h != NULL)
-                {
-                    *h = blank_08_object_preset_1;
-                    memcpy(h, raw, 0x10); /* header, obj, pad, flags, flags2 */
-                    memcpy(&h->maxdamage, raw + 0x70, 4);
-                    memcpy(&h->damage, raw + 0x74, 4);
-                    memcpy(&h->shadecol, raw + 0x78, 4);
-                    memcpy(&h->nextcol, raw + 0x7C, 4);
-                    h->weaponnum = (s8) raw[0x80];
-                    h->LinkedWeaponType = (s8) raw[0x81];
-                    memcpy(&h->timer, raw + 0x82, 2);
-                    weapon = h;
-                }
-            }
-#endif
             weaponLoadProjectileModels((s8)weapon->weaponnum);
             sub_GAME_7F052030(weapon, chr);
         }
@@ -645,7 +615,7 @@ void weaponAssignToHome(s32 arg0, WeaponObjRecord* weapon, s32 cmdindex)
         hastoken = 1;
         giveweapon = 1;
 
-        if (MP_RULES())
+        if (portRegimeCount() >= 2 && !portCoopActive())   /* Co-Op: the mission's own weapons */
         {
             lastmpweaponnum = -1;
 
@@ -689,9 +659,7 @@ void weaponAssignToHome(s32 arg0, WeaponObjRecord* weapon, s32 cmdindex)
             }
         }
 
-#ifndef TARGET_N64
         {
-            extern s32 portTrueEnemyRocketsEnabled(void);
             if (portTrueEnemyRocketsEnabled() && cheatIsActive(CHEAT_ENEMY_ROCKETS))
             {
                 switch ((s8) weapon->weaponnum)
@@ -728,7 +696,6 @@ void weaponAssignToHome(s32 arg0, WeaponObjRecord* weapon, s32 cmdindex)
                 }
             }
         }
-#endif
 
         if ((weapon->weaponnum != ITEM_UNARMED) && giveweapon)
         {
@@ -778,7 +745,6 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
 
     if (arg1->lookpad >= 0)
     {
-#ifndef TARGET_N64
         /* PORT: the model chain can be NULL here (bad model id, or the prop
          * couldn't be positioned), so skip the camera's pad-relative setup and
          * keep its default orientation. Check every link, including
@@ -788,7 +754,6 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
             arg1->model->obj->Switches == NULL || arg1->model->obj->Switches[0] == NULL ||
             arg1->model->obj->Switches[0]->Data == NULL)
         {
-            extern int printf(const char *, ...);
             static s32 warned;
             if (warned < 8)
             {
@@ -801,7 +766,6 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
             }
             return;
         }
-#endif
         temp_a2 = (struct coord3d*)arg1->model->obj->Switches[0]->Data;
 
         if (isNotBoundPad(arg1->lookpad))
@@ -847,52 +811,6 @@ void setupCctv(s32 arg0, CCTVRecord *arg1, s32 cmdindex)
         arg1->unkC4 = atan2f(sp44.f[0] - sp50->pos.f[0], sp44.f[2] - sp50->pos.f[2]);
         arg1->timer = 0;
 
-#ifndef TARGET_N64
-        { /* GE_DUMP_BOND: log each CCTV camera's pad look direction, aim vector
-           * and their agreement (dot < 0 means aiming backward of the pad's facing). */
-            extern char *getenv(const char *);
-            static int probing = -1;
-            if (probing < 0) probing = getenv("GE_DUMP_BOND") != NULL;
-            if (probing) {
-                f32 ax = sp44.f[0] - sp50->pos.f[0];
-                f32 ay = sp44.f[1] - sp50->pos.f[1];
-                f32 az = sp44.f[2] - sp50->pos.f[2];
-                f32 dotlook = ax * sp50->look.f[0] + ay * sp50->look.f[1] + az * sp50->look.f[2];
-                fprintf(stderr,
-                        "cctvprobe: pad=%d look=(%.2f,%.2f,%.2f) up=(%.2f,%.2f,%.2f) aim=(%.2f,%.2f,%.2f) yaw=%.2f dotlook=%.3f%s\n",
-                        arg1->lookpad,
-                        sp50->look.f[0], sp50->look.f[1], sp50->look.f[2],
-                        sp50->up.f[0], sp50->up.f[1], sp50->up.f[2],
-                        ax, ay, az, arg1->unkC4, dotlook,
-                        dotlook < 0.0f ? "  <-- BACKWARD" : "");
-                fprintf(stderr,
-                        "cctvprobe:   lenslocal=(%.2f,%.2f,%.2f) mtxX=(%.2f,%.2f,%.2f) mtxY=(%.2f,%.2f,%.2f) mtxZ=(%.2f,%.2f,%.2f)\n",
-                        temp_a2->f[0], temp_a2->f[1], temp_a2->f[2],
-                        arg1->mtx.m[0][0], arg1->mtx.m[0][1], arg1->mtx.m[0][2],
-                        arg1->mtx.m[1][0], arg1->mtx.m[1][1], arg1->mtx.m[1][2],
-                        arg1->mtx.m[2][0], arg1->mtx.m[2][1], arg1->mtx.m[2][2]);
-                {
-                    ModelRoData_BoundingBoxRecord *bb = chrobjGetBboxFromObjectRecord((ObjectRecord *) arg1);
-                    fprintf(stderr,
-                            "cctvprobe:   proppos=(%.2f,%.2f,%.2f) padpos=(%.2f,%.2f,%.2f) modelbbox=%s",
-                            arg1->prop->pos.f[0], arg1->prop->pos.f[1], arg1->prop->pos.f[2],
-                            sp50->pos.f[0], sp50->pos.f[1], sp50->pos.f[2],
-                            bb == NULL ? "NULL\n" : "");
-                    if (bb != NULL) {
-                        fprintf(stderr, "(%.2f..%.2f, %.2f..%.2f, %.2f..%.2f)\n",
-                                bb->Bounds.xmin, bb->Bounds.xmax, bb->Bounds.ymin, bb->Bounds.ymax, bb->Bounds.zmin, bb->Bounds.zmax);
-                    }
-                    if (!isNotBoundPad(arg1->lookpad)) {
-                        struct BoundPadRecord *bp = &g_CurrentSetup.boundpads[getBoundPadNum(arg1->lookpad)];
-                        fprintf(stderr, "cctvprobe:   boundpad bbox x(%.1f..%.1f) y(%.1f..%.1f) z(%.1f..%.1f)\n",
-                                bp->bbox.xmin, bp->bbox.xmax, bp->bbox.ymin, bp->bbox.ymax,
-                                bp->bbox.zmin, bp->bbox.zmax);
-                    }
-                }
-                fflush(stderr);
-            }
-        }
-#endif
     }
 }
 
@@ -984,9 +902,7 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
     ObjectRecord *owner;
     PropRecord *prop;
     f32 scale;
-#ifndef TARGET_N64
     s32 ownerok; /* see the owner-model guard below */
-#endif
 
     monitor->Monitor = g_MonitorAnimController;
     record = &monitor->Monitor;
@@ -1002,7 +918,7 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
         scale = monitor->extrascale * (1.0f / 256.0f);
         monitor->damage = *(s32*)&monitor->damage / M_U16_MAX_VALUE_F;
 
-        if (MP_RULES())
+        if (portRegimeCount() >= 2 && !portCoopActive())
         {
             monitor->state |= PROPSTATE_RESPAWN;
         }
@@ -1010,7 +926,6 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
         prop = objInitWithAutoModel((ObjectRecord*)monitor);
         monitor->embedment = embedmentAllocate();
 
-#ifndef TARGET_N64
         /* PORT: the monitor attaches to its owner's model, which is NULL if the
          * owner couldn't be positioned, so skip the attach and keep the
          * monitor's own model. This should be unreachable since the stan cache
@@ -1021,7 +936,6 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
 
         if (prop != NULL && monitor->embedment != NULL && !ownerok)
         {
-            extern int printf(const char *, ...);
             static s32 warned;
 
             if (warned < 8)
@@ -1034,9 +948,6 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
         }
 
         if (prop && monitor->embedment && ownerok)
-#else
-        if (prop && monitor->embedment)
-#endif
         {
             monitor->runtime_bitflags |= RUNTIMEBITFLAG_EMBEDDED;
             modelSetScale(monitor->model, monitor->model->scale * scale);
@@ -1078,19 +989,6 @@ void setupSingleMonitor(s32 stageID, MonitorObjRecord *monitor, s32 cmdindex)
 
 void setupMultiMonitor(s32 stageID, MultiMonitorObjRecord* monitor, s32 cmdindex)
 {
-#ifdef TARGET_N64
-    monitor->Monitor[0] = g_MonitorAnimController;
-    monitorSetImageByNum(&monitor->Monitor[0], monitor->ImageNums[0]);
-
-    monitor->Monitor[1] = g_MonitorAnimController;
-    monitorSetImageByNum(&monitor->Monitor[1], monitor->ImageNums[1]);
-
-    monitor->Monitor[2] = g_MonitorAnimController;
-    monitorSetImageByNum(&monitor->Monitor[2], monitor->ImageNums[2]);
-
-    monitor->Monitor[3] = g_MonitorAnimController;
-    monitorSetImageByNum(&monitor->Monitor[3], monitor->ImageNums[3]);
-#else
     /* PORT: ImageNums is a u8[4] stored as one raw hex word in the generated
      * setups, so on little-endian its bytes are reversed. Read ImageNums[3-i]
      * so each screen gets its own animation (only visible when the four values
@@ -1106,7 +1004,6 @@ void setupMultiMonitor(s32 stageID, MultiMonitorObjRecord* monitor, s32 cmdindex
 
     monitor->Monitor[3] = g_MonitorAnimController;
     monitorSetImageByNum(&monitor->Monitor[3], monitor->ImageNums[0]);
-#endif
 
     domakedefaultobj(stageID, monitor, cmdindex);
 }
@@ -1151,7 +1048,6 @@ void sub_GAME_7F00324C(struct BoundPadRecord *arg0, s32 *arg1, s32 *arg2, struct
 
     if (1);
 
-#ifndef TARGET_N64
     /* lame-pad door: stan never resolved (see the stanwalk NULL guard);
      * -1 = the "no room" sentinel this function already uses for arg2 */
     if (sp4C == NULL)
@@ -1160,7 +1056,6 @@ void sub_GAME_7F00324C(struct BoundPadRecord *arg0, s32 *arg1, s32 *arg2, struct
         *arg2 = -1;
         return;
     }
-#endif
     *arg1 = (s32) sp4C->room;
     sp4C = sp2C;
 
@@ -1172,13 +1067,11 @@ void sub_GAME_7F00324C(struct BoundPadRecord *arg0, s32 *arg1, s32 *arg2, struct
 
     if (1);
 
-#ifndef TARGET_N64
     if (sp4C == NULL)
     {
         *arg2 = -1;
         return;
     }
-#endif
     *arg2 = (s32) sp4C->room;
 
     if (*arg2 == *arg1)
@@ -1338,19 +1231,6 @@ void setupDoor(s32 arg0, struct DoorRecord *door, s32 arg2)
         spC8.f[0] = sp118.f[0];
         spC8.f[1] = sp118.f[1];
         spC8.f[2] = sp118.f[2];
-#ifndef TARGET_N64
-        {
-            extern char *getenv(const char *);
-            extern void portConLogf(const char *fmt, ...);
-            static s32 dbg = -1;
-            if (dbg < 0) dbg = getenv("GE_DOORDBG") != NULL;
-            if (dbg)
-                portConLogf("ge: setupDoor #%d model=%d pad=%d pos=(%.0f %.0f %.0f) up=(%.2f %.2f %.2f) look=(%.2f %.2f %.2f) bbox=(%.0f %.0f %.0f %.0f %.0f %.0f) centre=(%.0f %.0f %.0f) posstan=(%.0f %.0f %.0f)\n",
-                    (int) arg2, (int) modelnum, (int) door->pad, pad->pos.f[0], pad->pos.f[1], pad->pos.f[2], pad->up.f[0], pad->up.f[1], pad->up.f[2],
-                    pad->look.f[0], pad->look.f[1], pad->look.f[2], pad->bbox.xmin, pad->bbox.xmax, pad->bbox.ymin, pad->bbox.ymax, pad->bbox.zmin, pad->bbox.zmax,
-                    sp118.f[0], sp118.f[1], sp118.f[2], sp1B8.f[0], sp1B8.f[1], sp1B8.f[2]);
-        }
-#endif
 
         if (!(door->flags2 & 1))
         {
@@ -1504,14 +1384,6 @@ void setupDoor(s32 arg0, struct DoorRecord *door, s32 arg2)
  * onto the RAM copy, but the compiled-in setup files already hold real
  * pointers. Those must pass through unchanged, since adding the base again
  * doubles them and crashes. */
-#ifdef PORT_LP64
-#define PORT_PNAME_HOSTCOPY g_portSetupFromRom /* 4-byte wire name table vs 8-byte host pname */
-#else
-#define PORT_PNAME_HOSTCOPY 0
-#endif
-#ifdef TARGET_N64
-#define SETUP_PROMOTE(base, val) ((void *) (((u32) (base)) + ((u32) (val))))
-#else
 /* Don't try to tell pointers from offsets by address (e.g. `val >=
  * 0x10000000`): that only holds for some image bases and caused pointer
  * doubling crashes. Compiled-in setups always pass through; only ROM-loaded
@@ -1519,29 +1391,74 @@ void setupDoor(s32 arg0, struct DoorRecord *door, s32 arg2)
 /* ROM loading (port/src/romfile_setup.c): a setup loaded from the ROM is the
  * N64 image (offsets), so it uses the N64 promotion. Set right after the file loads, below. */
 s32 g_portSetupFromRom;
-s32 g_portPropdefsHost; /* LP64: g_CurrentSetup.propDefs is the expanded host-layout copy (lp64_setup.c) */
-s32 g_portNumWaypoints; /* PORT: waypoints in the host table (0 = compiled setup) */
-s32 g_portNumWaygroups;
-#define SETUP_PROMOTE(base, val) (g_portSetupFromRom ? (void *) ((uintptr_t) (base) + (u32) (val)) : (void *) (uintptr_t) (val))
+/* 64-bit: a ROM-served setup is rebuilt in host layout with its offsets
+ * already resolved (romfile_setup.c romfileSetupWiden), so it passes through
+ * like a compiled-in one; the N64-layout fixups below are skipped for it. */
+s32 g_portSetupWidened;
+#define SETUP_PROMOTE(base, val) ((g_portSetupFromRom && !g_portSetupWidened) ? (void *) (uintptr_t) (((u32) (uintptr_t) (base)) + ((u32) (uintptr_t) (val))) : (void *) (uintptr_t) (val))
 
-/* bring-up (GE_DUMP_BOND): called at load milestones to find which step
- * corrupts the path waypoints data. */
-s32 portDbgWpBad(void)
+/* The compiled-setup generator emitted a few words as raw big-endian literals
+ * instead of through _mkword, and the ROM converter reproduces that layout, so
+ * these known words are swapped on each load. Word indices are those of the
+ * N64 record layout: on 64-bit the rebuild calls this before widening. */
+void portSetupFixPropDefWords(u32 type, u32 *pd)
 {
-    s32 i;
+    u32 w;
 
-    if (g_CurrentSetup.pathwaypoints == NULL)
+    switch (type)
     {
-        return 0;
+        case PROPDEF_GUARD:
+            pd[3] = (pd[3] >> 16) | (pd[3] << 16);
+            break;
+
+        /* Damage capacity (word 29, offset 0x74) is read as one
+         * 16.16 word, but _mkword's pair swap put the value in
+         * the low half, so every destructible object broke in
+         * one shot. Swap it back. */
+        case PROPDEF_DOOR:
+        case PROPDEF_PROP:
+        case PROPDEF_KEY:
+        case PROPDEF_ALARM:
+        case PROPDEF_CCTV:
+        case PROPDEF_MAGAZINE:
+        case PROPDEF_COLLECTABLE:
+        case PROPDEF_MONITOR:
+        case PROPDEF_MULTI_MONITOR:
+        case PROPDEF_RACK:
+        case PROPDEF_AUTOGUN:
+        case PROPDEF_HAT:
+        case PROPDEF_AMMO:
+        case PROPDEF_ARMOUR:
+        case PROPDEF_GAS_RELEASING:
+        case PROPDEF_VEHICHLE:
+        case PROPDEF_AIRCRAFT:
+        case PROPDEF_UNK41:
+        case PROPDEF_GLASS:
+        case PROPDEF_SAFE:
+        case PROPDEF_TANK:
+        case PROPDEF_TINTED_GLASS:
+            pd[29] = (pd[29] >> 16) | (pd[29] << 16);
+            break;
+
+        case PROPDEF_OBJECTIVE_START:
+            pd[2] = (pd[2] >> 16) | (pd[2] << 16);
+            w = pd[3];
+            pd[3] = (w >> 24) | ((w >> 8) & 0xff00) | ((w & 0xff00) << 8) | (w << 24);
+            break;
+
+        case PROPDEF_WATCH_MENU_OBJECTIVE_TEXT:
+            pd[2] = (pd[2] >> 16) | (pd[2] << 16);
+            break;
+
+        /* GUARD_ATTRIBUTE word 2 (unk8 u16 / unkA s8 /
+         * GrenadeProb s8) was emitted raw, so GrenadeProb read
+         * as 0 on PC. Fully byte-reverse it (unk8/unkA are
+         * always 0, so their order doesn't matter). */
+        case PROPDEF_GUARD_ATTRIBUTE:
+            w = pd[2];
+            pd[2] = (w >> 24) | ((w >> 8) & 0xff00) | ((w & 0xff00) << 8) | (w << 24);
+            break;
     }
-    for (i = 0; g_CurrentSetup.pathwaypoints[i].padID != -1 && i < 1000; i++)
-    {
-        if ((u32) g_CurrentSetup.pathwaypoints[i].padID > 4096u)
-        {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 /* PORT: setup-file snapshot and restore.
@@ -1625,179 +1542,6 @@ static u32 portMeasureBoundPads(u32 *pads)
     return ((u32) (vol + 1) - (u32) pads) / 4;
 }
 
-/* Load-time setup lint: byte-swapped or garbled setup data shows up as
- * references that don't resolve, so check them once per stage load and log one
- * line per problem. No output means the setup's cross-references are sound. */
-static void portLintSetup(void)
-{
-    s32 bad = 0;
-
-    { /* Weapon props are read through ChrRecord, so act_attack.attack_item must
-       * overlay WeaponObjRecord.weaponnum. Keep this pinned at compile time (it
-       * has drifted before, see bondtypes.h). */
-        typedef char portAliasContract[
-            (offsetof(ChrRecord, act_attack.attack_item)
-             == offsetof(WeaponObjRecord, weaponnum)) ? 1 : -1];
-    }
-    s32 padcount = 0;
-    s32 index;
-    PropDefHeaderRecord *phead;
-    struct PadRecord *pad;
-    struct BoundPadRecord *vol;
-
-    if (g_CurrentSetup.pads != NULL)
-    {
-        for (pad = g_CurrentSetup.pads; pad->plink != NULL; pad++)
-        {
-            if (pad->stan == NULL || ((StandTile *) pad->stan)->id == 0)
-            {
-                /* Pad with no (or a zeroed) floor tile: find a tile from the
-                 * pad's position like the padrc fallback does, then walk back
-                 * toward the pad so it ends up under or near it. A wrong but
-                 * real nearby tile beats crashes or spawning into the void; the
-                 * lint line still reports the bad data. */
-                const char *why = (pad->stan == NULL) ? "no stan" : "ZERO-TILE stan";
-                coord3d fixpos;
-                fixpos.f[0] = pad->pos.f[0];
-                fixpos.f[1] = pad->pos.f[1];
-                fixpos.f[2] = pad->pos.f[2];
-                pad->stan = sub_GAME_7F0AFB78(&fixpos.f[0], &fixpos.f[1], &fixpos.f[2], 0);
-
-                if (pad->stan != NULL)
-                {
-                    extern s32 getTileRoom(StandTile *tile);
-                    StandTile *walked = (StandTile *) pad->stan;
-                    f32 dx, dy, dz;
-                    if (walkTilesBetweenPoints_NoCallback(&walked, fixpos.f[0], fixpos.f[2],
-                                                          pad->pos.f[0], pad->pos.f[2]) && walked != NULL
-                        && walked->id != 0)
-                    {
-                        pad->stan = walked;
-                    }
-                    dx = fixpos.f[0] - pad->pos.f[0];
-                    dy = fixpos.f[1] - pad->pos.f[1];
-                    dz = fixpos.f[2] - pad->pos.f[2];
-                    fprintf(stderr,
-                            "ge: setup lint: pad %d (%s) %s - FIXED room=%d moved=%.0f pos=(%.0f %.0f %.0f)\n",
-                            (s32) (pad - g_CurrentSetup.pads), pad->plink, why,
-                            getTileRoom((StandTile *) pad->stan),
-                            sqrtf(dx * dx + dy * dy + dz * dz),
-                            pad->pos.f[0], pad->pos.f[1], pad->pos.f[2]);
-                }
-                else
-                {
-                    fprintf(stderr, "ge: setup lint: pad %d (%s) %s - UNRESOLVED\n",
-                            (s32) (pad - g_CurrentSetup.pads), pad->plink, why);
-                }
-                if (pad->stan == NULL)
-                {
-                    bad++;
-                }
-            }
-
-            padcount++;
-        }
-    }
-
-    if (g_CurrentSetup.boundpads != NULL)
-    {
-        for (vol = g_CurrentSetup.boundpads; vol->plink != NULL; vol++)
-        {
-            if (vol->stan == NULL || ((StandTile *) vol->stan)->id == 0)
-            {
-                coord3d fixpos;
-                fixpos.f[0] = vol->pos.f[0];
-                fixpos.f[1] = vol->pos.f[1];
-                fixpos.f[2] = vol->pos.f[2];
-                vol->stan = sub_GAME_7F0AFB78(&fixpos.f[0], &fixpos.f[1], &fixpos.f[2], 0);
-
-                if (vol->stan != NULL)
-                {
-                    StandTile *walked = (StandTile *) vol->stan;
-                    if (walkTilesBetweenPoints_NoCallback(&walked, fixpos.f[0], fixpos.f[2],
-                                                          vol->pos.f[0], vol->pos.f[2]) && walked != NULL
-                        && walked->id != 0)
-                    {
-                        vol->stan = walked;
-                    }
-                }
-
-                fprintf(stderr, "ge: setup lint: boundpad %d (%s) has no/zero stan%s\n",
-                        (s32) (vol - g_CurrentSetup.boundpads), vol->plink,
-                        (vol->stan != NULL) ? " - FIXED via position finder" : " - UNRESOLVED");
-                if (vol->stan == NULL)
-                {
-                    bad++;
-                }
-            }
-        }
-    }
-
-    phead = (PropDefHeaderRecord *) g_CurrentSetup.propDefs;
-    index = 0;
-
-    if (phead != NULL)
-    {
-        while (phead->type != PROPDEF_END)
-        {
-            switch (phead->type)
-            {
-                case PROPDEF_GUARD:
-                {
-                    GuardRecord *g = (GuardRecord *) phead;
-
-                    if (g->Data == NULL)
-                    {
-                        fprintf(stderr, "ge: setup lint: guard %d (chrnum %d, pad %d) did not spawn\n",
-                                index, (s16) g->chrnum, g->PadID);
-                        bad++;
-                    }
-
-                    if (g->chrpreset1 != 0xFFFF && chrFindByLiteralId((s16) g->chrpreset1) == NULL)
-                    {
-                        fprintf(stderr, "ge: setup lint: guard %d (chrnum %d) chrpreset %d resolves to no chr\n",
-                                index, (s16) g->chrnum, (s16) g->chrpreset1);
-                        bad++;
-                    }
-
-                    if (g->Preset != 0xFFFF && isNotBoundPad(g->Preset) && g->Preset >= padcount)
-                    {
-                        fprintf(stderr, "ge: setup lint: guard %d (chrnum %d) pad preset %d out of range (%d pads)\n",
-                                index, (s16) g->chrnum, g->Preset, padcount);
-                        bad++;
-                    }
-                    break;
-                }
-
-                case PROPDEF_OBJECTIVE_START:
-                case PROPDEF_WATCH_MENU_OBJECTIVE_TEXT:
-                {
-                    /* both layouts share the header/menu/reserved/text head */
-                    struct objective_entry *o = (struct objective_entry *) phead;
-                    u8 *txt = (o->text != 0) ? langGet(o->text) : NULL;
-
-                    if (o->text == 0 || txt == NULL || txt[0] == '\0')
-                    {
-                        fprintf(stderr, "ge: setup lint: %s %d text id 0x%04x unresolved\n",
-                                (phead->type == PROPDEF_OBJECTIVE_START) ? "objective" : "watchtext",
-                                index, o->text);
-                        bad++;
-                    }
-                    break;
-                }
-            }
-
-            phead = (PropDefHeaderRecord *) (((u32 *) phead) + sizepropdef(phead));
-            index++;
-        }
-    }
-
-    if (bad != 0)
-    {
-        fprintf(stderr, "ge: setup lint: %d issue(s) above\n", bad);
-        fflush(stderr);
-    }
-}
 
 static void portRestoreSetupRegion(u32 *ptr, u32 (*measure)(u32 *))
 {
@@ -1857,104 +1601,7 @@ static void portRestoreSetupRegion(u32 *ptr, u32 (*measure)(u32 *))
     savedcount++;
 }
 
-void portDbgCheckWp(const char *tag)
-{
-    extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-    f32 v[5];
-    s32 bad = 0;
-    s32 first = -1;
-    s32 last = -1;
-    s32 i;
 
-    if (g_CurrentSetup.pathwaypoints == NULL)
-    {
-        return;
-    }
-    for (i = 0; g_CurrentSetup.pathwaypoints[i].padID != -1 && i < 1000; i++)
-    {
-        if ((u32) g_CurrentSetup.pathwaypoints[i].padID > 4096u)
-        {
-            bad++;
-            last = i;
-            if (first < 0)
-            {
-                first = i;
-            }
-        }
-    }
-    v[0] = (f32) g_CurrentSetup.pathwaypoints[67].padID;
-    v[1] = (f32) bad;
-    v[2] = (f32) first;
-    v[3] = (f32) last;
-    v[4] = (f32) i;
-    ge_dbg_vec(tag, v, 5);
-}
-#endif
-
-#ifndef TARGET_N64
-/* GE_PROPDUMP=1 (triage F5): one line per positioned prop after a stage load -
- * index, type, model id, pad, world position and damage capacity. Finding the
- * thing to shoot at was the blocker for testing F5.2/F5.3 headlessly; the CCTV
- * probe solved that for cameras and this generalises it. */
-static void portPropDump(void)
-{
-    extern char *getenv(const char *);
-    extern int printf(const char *, ...);
-    PropDefHeaderRecord *phead;
-    s32 index = 0;
-
-    if (getenv("GE_PROPDUMP") == NULL || g_CurrentSetup.propDefs == NULL)
-    {
-        return;
-    }
-
-    phead = g_CurrentSetup.propDefs;
-
-    while (phead->type != PROPDEF_END)
-    {
-        /* Every ObjectRecord-shaped propdef is handled, not a hand-picked
-         * subset, because a misplaced air vent was hiding under a type the
-         * subset skipped. DOOR/GLASS/TAG carry the same header. */
-        switch (phead->type)
-        {
-            case PROPDEF_DOOR:
-            case PROPDEF_PROP:
-            case PROPDEF_KEY:
-            case PROPDEF_ALARM:
-            case PROPDEF_AMMO:
-            case PROPDEF_ARMOUR:
-            case PROPDEF_GAS_RELEASING:
-            case PROPDEF_MAGAZINE:
-            case PROPDEF_COLLECTABLE:
-            case PROPDEF_RACK:
-            case PROPDEF_MONITOR:
-            case PROPDEF_MULTI_MONITOR:
-            case PROPDEF_AUTOGUN:
-            case PROPDEF_HAT:
-            case PROPDEF_CCTV:
-            case PROPDEF_GLASS:
-            case PROPDEF_TINTED_GLASS:
-            case PROPDEF_SAFE:
-            {
-                ObjectRecord *obj = (ObjectRecord *) phead;
-
-                printf("ge: prop %3d type=%2d model=%3d pad=%5d room=%3d cap=%.1f flags=%08x pos=(%.0f,%.0f,%.0f)%s\n",
-                       index, obj->type, obj->obj, obj->pad,
-                       (obj->prop != NULL) ? (s32) obj->prop->rooms[0] : -1,
-                       obj->damage, (u32) obj->flags,
-                       (obj->prop != NULL) ? obj->prop->pos.f[0] : 0.0f,
-                       (obj->prop != NULL) ? obj->prop->pos.f[1] : 0.0f,
-                       (obj->prop != NULL) ? obj->prop->pos.f[2] : 0.0f,
-                       (obj->prop != NULL) ? "" : " NO-PROP");
-                break;
-            }
-        }
-
-        phead = (PropDefHeaderRecord *) (((u32 *) phead) + sizepropdef(phead));
-        index++;
-    }
-}
-#endif
 
 void proplvreset2(enum LEVELID stageId)
 {
@@ -1962,12 +1609,9 @@ void proplvreset2(enum LEVELID stageId)
     s32 withchrs;
     s32 withobjs;
 
-#ifndef TARGET_N64
     {
-        extern s32 g_PortNotPositioned;
         g_PortNotPositioned = 0; /* the diagnostic cap is per stage load */
     }
-#endif
 
     withchrs = (((void *) tokenFind(1, "-nochr")) == NULL) && (((void *) tokenFind(1, "-noprop")) == NULL);
     withobjs = (((void *) tokenFind(1, "-noobj")) == NULL) && (((void *) tokenFind(1, "-noprop")) == NULL);
@@ -1981,10 +1625,14 @@ void proplvreset2(enum LEVELID stageId)
      */
     for (pitem = PitemZ_entries; pitem < &PitemZ_entries[ARRAYCOUNT(PitemZ_entries) - 1]; pitem++)
     {
+        if (pitem->header == NULL)
+        {
+            break; /* the terminator: the PC array is bigger than the table */
+        }
         pitem->header->RootNode = NULL;
     }
 
-    if ((stageId <= (LEVELID_MAX + 1)) && setup_text_pointers[stageId])
+    if ((stageId >= 0 && stageId < port_setup_name_count) && setup_text_pointers[stageId])
     {
         char strResource[0x100] = ""; // Scratch buffer for synthesizing the
                                       // setup file's name at runtime.
@@ -2006,7 +1654,7 @@ void proplvreset2(enum LEVELID stageId)
          * There are no slots for the mp stages in setup_text_pointers. The name
          * is created by adding "mp_" after the "U" e.g. "Ump_setuparchZ"
          */
-        if (MP_RULES())
+        if (portRegimeCount() >= 2 && !portCoopActive())   /* Co-Op plays the solo setup */
         {
             strcat(strResource, "mp_"); // -> "Ump_"
         }
@@ -2016,13 +1664,21 @@ void proplvreset2(enum LEVELID stageId)
 
         g_ptrStageSetupFile = _fileNameLoadToBank(strResource, FILELOADMETHOD_DEFAULT, 256, MEMPOOL_STAGE);
 
-#ifndef TARGET_N64
         {
-            extern s32 romdataFileServed(s32 index);
             g_portSetupFromRom = romdataFileServed(fileGetIndex((u8 *) strResource));
-            g_portPropdefsHost = 0;
-        }
+            g_portSetupWidened = 0;
+#if IS_64_BIT
+            if (g_portSetupFromRom)
+            {
+                s32 setupidx = fileGetIndex((u8 *) strResource);
+
+                g_ptrStageSetupFile = romfileSetupWiden((u8 *) g_ptrStageSetupFile,
+                                                        get_pc_remaining_buffer_for_index(setupidx),
+                                                        strResource, setupidx);
+                g_portSetupWidened = 1;
+            }
 #endif
+        }
         local_stage = g_ptrStageSetupFile;
         langLoadToAddr(langGetLangBankIndexFromStagenum(stageId));
 
@@ -2030,226 +1686,19 @@ void proplvreset2(enum LEVELID stageId)
          * The setup file stores every internal reference as a byte offset from
          * the start of the file, so rebase them all onto the RAM copy at
          * local_stage.
-         *
-         * PORT: the cart header is ten 32-bit offsets; the host stagesetup has
-         * 8-byte pointer fields, so a ROM-served setup must be read as words
-         * (romfileSetupConvert leaves them native-endian). Its AI list table is
-         * 8-byte {offset, id} entries while AIListRecord is 16 bytes host-side,
-         * so a host copy is built here.
          */
-        if (g_portSetupFromRom)
-        {
-            u32 *wh = (u32 *) local_stage;
-            u8 *base = (u8 *) local_stage;
+        g_CurrentSetup.pathwaypoints = SETUP_PROMOTE(local_stage, local_stage->pathwaypoints);
+        g_CurrentSetup.waypointgroups = SETUP_PROMOTE(local_stage, local_stage->waypointgroups);
+        g_CurrentSetup.intro = SETUP_PROMOTE(local_stage, local_stage->intro);
+        g_CurrentSetup.propDefs = SETUP_PROMOTE(local_stage, local_stage->propDefs);
+        g_CurrentSetup.patrolpaths = SETUP_PROMOTE(local_stage, local_stage->patrolpaths);
+        g_CurrentSetup.ailists = SETUP_PROMOTE(local_stage, local_stage->ailists);
+        g_CurrentSetup.pads = SETUP_PROMOTE(local_stage, local_stage->pads);
+        g_CurrentSetup.boundpads = SETUP_PROMOTE(local_stage, local_stage->boundpads);
 
-            g_CurrentSetup.intro = SETUP_PROMOTE(local_stage, wh[2]);
-            g_CurrentSetup.propDefs = SETUP_PROMOTE(local_stage, wh[3]);
-
-            /* waypoints: wire entries are 16 bytes {padID, neighbours*32, groupNum, dist} */
-            {
-                static waypoint s_Wp[4096];
-                u32 *w = wh[0] ? (u32 *) (base + wh[0]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 4095 && (s32) w[n * 4] >= 0)
-                    {
-                        s_Wp[n].padID = (s32) w[n * 4];
-                        s_Wp[n].neighbours = SETUP_PROMOTE(local_stage, w[n * 4 + 1]);
-                        s_Wp[n].groupNum = (s32) w[n * 4 + 2];
-                        s_Wp[n].dist = (s32) w[n * 4 + 3];
-                        n++;
-                    }
-                    s_Wp[n].padID = -1;
-                    s_Wp[n].neighbours = NULL;
-                    s_Wp[n].groupNum = 0;
-                    s_Wp[n].dist = 0;
-                    g_CurrentSetup.pathwaypoints = s_Wp;
-#ifndef TARGET_N64
-                    {
-                        extern void portConLogf(const char *fmt, ...);
-                        extern s32 g_portNumWaypoints;
-                        s32 q, mx = -1;
-                        g_portNumWaypoints = n;
-                        for (q = 0; q < n; q++) {
-                            s32 *nb = (s32 *) s_Wp[q].neighbours;
-                            s32 k;
-                            if (nb == NULL) continue;
-                            for (k = 0; k < 64 && nb[k] >= 0; k++) {
-                                if (nb[k] > mx) mx = nb[k];
-                            }
-                        }
-                        portConLogf("ge: wp n=%d maxNeighbour=%d hdr=%u,%u,%u,%u derived=%d gderived=%d\n",
-                                n, mx, wh[0], wh[1], wh[2], wh[3],
-                                (wh[1] > wh[0]) ? (s32) ((wh[1] - wh[0]) / 16) : -1,
-                                (wh[2] > wh[1]) ? (s32) ((wh[2] - wh[1]) / 12) : -1);
-                    }
-#endif
-                }
-                else
-                {
-                    g_CurrentSetup.pathwaypoints = NULL;
-                }
-            }
-
-            /* waygroups: wire entries are 12 bytes {neighbours*32, waypoints*32, dist} */
-            {
-                static waygroup s_Wg[1024];
-                u32 *w = wh[1] ? (u32 *) (base + wh[1]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 1023 && w[n * 3] != 0)
-                    {
-                        s_Wg[n].neighbours = SETUP_PROMOTE(local_stage, w[n * 3]);
-                        s_Wg[n].waypoints = SETUP_PROMOTE(local_stage, w[n * 3 + 1]);
-                        s_Wg[n].dist = (s32) w[n * 3 + 2];
-                        n++;
-                    }
-                    s_Wg[n].neighbours = NULL;
-                    s_Wg[n].waypoints = NULL;
-                    s_Wg[n].dist = 0;
-                    g_CurrentSetup.waypointgroups = s_Wg;
-                    { extern s32 g_portNumWaygroups; g_portNumWaygroups = n; }
-#ifndef TARGET_N64
-                    {
-                        extern void portConLogf(const char *fmt, ...);
-                        s32 q;
-                        portConLogf("ge: wg n=%d\n", n);
-                        for (q = 0; q < 6 && q < n; q++) {
-                            s32 *nb = (s32 *) s_Wg[q].neighbours;
-                            portConLogf("ge: wg[%d] nb=%p wp=%p ids=%d,%d,%d\n", q,
-                                    (void *) nb, (void *) s_Wg[q].waypoints,
-                                    nb ? nb[0] : -9, nb ? nb[1] : -9, nb ? nb[2] : -9);
-                        }
-                    }
-#endif
-                }
-                else
-                {
-                    g_CurrentSetup.waypointgroups = NULL;
-                }
-            }
-
-            /* patrol paths: wire entries are 8 bytes {waypoints*32, u8 ID, u8 isLoop, u16 len} */
-            {
-                static PathRecord s_Paths[1024];
-                u32 *w = wh[4] ? (u32 *) (base + wh[4]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 1023 && w[n * 2] != 0)
-                    {
-                        u8 *b = (u8 *) w + n * 8;
-
-                        s_Paths[n].waypoints = SETUP_PROMOTE(local_stage, w[n * 2]);
-                        s_Paths[n].ID = b[4];
-                        s_Paths[n].isLoop = b[5];
-                        s_Paths[n].len = (u16) (b[6] | (b[7] << 8));
-                        n++;
-                    }
-                    memset(&s_Paths[n], 0, sizeof(PathRecord));
-                    g_CurrentSetup.patrolpaths = s_Paths;
-                }
-                else
-                {
-                    g_CurrentSetup.patrolpaths = NULL;
-                }
-            }
-
-            /* pads: wire entries are 44 bytes (3 x coord3d, plink*32, stan*32) */
-            {
-                static PadRecord s_Pads[1024];
-                u8 *w = wh[6] ? (u8 *) (base + wh[6]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 1023 && *(u32 *) (w + 0x24) != 0)
-                    {
-                        memcpy(&s_Pads[n].pos, w, 36);
-                        s_Pads[n].plink = SETUP_PROMOTE(local_stage, *(u32 *) (w + 0x24));
-                        s_Pads[n].stan = SETUP_PROMOTE(local_stage, *(u32 *) (w + 0x28));
-                        n++;
-                        w += 44;
-                    }
-                    memset(&s_Pads[n], 0, sizeof(PadRecord));
-                    g_CurrentSetup.pads = s_Pads;
-                }
-                else
-                {
-                    g_CurrentSetup.pads = NULL;
-                }
-            }
-
-            /* bound pads: wire entries are 68 bytes (pad fields + bbox) */
-            {
-                static BoundPadRecord s_BoundPads[512];
-                u8 *w = wh[7] ? (u8 *) (base + wh[7]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 511 && *(u32 *) (w + 0x24) != 0)
-                    {
-                        memcpy(&s_BoundPads[n].pos, w, 36);
-                        s_BoundPads[n].plink = SETUP_PROMOTE(local_stage, *(u32 *) (w + 0x24));
-                        s_BoundPads[n].stan = SETUP_PROMOTE(local_stage, *(u32 *) (w + 0x28));
-                        memcpy(&s_BoundPads[n].bbox, w + 0x2c, sizeof(bbox));
-                        n++;
-                        w += 68;
-                    }
-                    memset(&s_BoundPads[n], 0, sizeof(BoundPadRecord));
-                    g_CurrentSetup.boundpads = s_BoundPads;
-                }
-                else
-                {
-                    g_CurrentSetup.boundpads = NULL;
-                }
-            }
-
-            {
-                static AIListRecord s_HostAiLists[512];
-                u32 *w = wh[5] ? (u32 *) (base + wh[5]) : NULL;
-                int n = 0;
-
-                if (w != NULL)
-                {
-                    while (n < 511 && w[n * 2] != 0)
-                    {
-                        s_HostAiLists[n].ailist = SETUP_PROMOTE(local_stage, w[n * 2]);
-                        s_HostAiLists[n].ID = (s32) w[n * 2 + 1];
-                        n++;
-                    }
-                    s_HostAiLists[n].ailist = NULL;
-                    s_HostAiLists[n].ID = 0;
-                    g_CurrentSetup.ailists = s_HostAiLists;
-                }
-                else
-                {
-                    g_CurrentSetup.ailists = NULL;
-                }
-            }
-        }
-        else
-        {
-            g_CurrentSetup.pathwaypoints = SETUP_PROMOTE(local_stage, local_stage->pathwaypoints);
-            g_CurrentSetup.waypointgroups = SETUP_PROMOTE(local_stage, local_stage->waypointgroups);
-            g_CurrentSetup.intro = SETUP_PROMOTE(local_stage, local_stage->intro);
-            g_CurrentSetup.propDefs = SETUP_PROMOTE(local_stage, local_stage->propDefs);
-            g_CurrentSetup.patrolpaths = SETUP_PROMOTE(local_stage, local_stage->patrolpaths);
-            g_CurrentSetup.ailists = SETUP_PROMOTE(local_stage, local_stage->ailists);
-            g_CurrentSetup.pads = SETUP_PROMOTE(local_stage, local_stage->pads);
-            g_CurrentSetup.boundpads = SETUP_PROMOTE(local_stage, local_stage->boundpads);
-        }
-
-#ifndef TARGET_N64
         /* a ROM-served setup is a fresh copy every load (the N64 way) -
          * the snapshot/restore exists only for the compiled-in files */
-        if (!g_portSetupFromRom)
+        if (!g_portSetupFromRom && !g_portSetupWidened)
         {
             portRestoreSetupRegion((u32 *) g_CurrentSetup.propDefs, portMeasurePropDefs);
             portRestoreSetupRegion((u32 *) g_CurrentSetup.intro, portMeasureIntro);
@@ -2262,6 +1711,7 @@ void proplvreset2(enum LEVELID stageId)
          *  GUARD word 3 (Preset / chrpreset1 u16s, else hostages flee at spawn),
          *  OBJECTIVE_START word 2 (halves) and word 3 (full byte reverse),
          *  WATCH_MENU_OBJECTIVE_TEXT word 2 (halves). */
+        if (!g_portSetupWidened)
         {
             u32 *pd = (u32 *) g_CurrentSetup.propDefs;
 
@@ -2269,147 +1719,32 @@ void proplvreset2(enum LEVELID stageId)
             {
                 while (((PropDefHeaderRecord *) pd)->type != PROPDEF_END)
                 {
-                    u32 w;
-
-                    switch (((PropDefHeaderRecord *) pd)->type)
-                    {
-                        case PROPDEF_GUARD:
-                            pd[3] = (pd[3] >> 16) | (pd[3] << 16);
-                            break;
-
-                        /* Damage capacity (word 29, offset 0x74) is read as one
-                         * 16.16 word, but _mkword's pair swap put the value in
-                         * the low half, so every destructible object broke in
-                         * one shot. Swap it back. */
-                        case PROPDEF_DOOR:
-                        case PROPDEF_PROP:
-                        case PROPDEF_KEY:
-                        case PROPDEF_ALARM:
-                        case PROPDEF_CCTV:
-                        case PROPDEF_MAGAZINE:
-                        case PROPDEF_COLLECTABLE:
-                        case PROPDEF_MONITOR:
-                        case PROPDEF_MULTI_MONITOR:
-                        case PROPDEF_RACK:
-                        case PROPDEF_AUTOGUN:
-                        case PROPDEF_HAT:
-                        case PROPDEF_AMMO:
-                        case PROPDEF_ARMOUR:
-                        case PROPDEF_GAS_RELEASING:
-                        case PROPDEF_VEHICHLE:
-                        case PROPDEF_AIRCRAFT:
-                        case PROPDEF_UNK41:
-                        case PROPDEF_GLASS:
-                        case PROPDEF_SAFE:
-                        case PROPDEF_TANK:
-                        case PROPDEF_TINTED_GLASS:
-                            pd[29] = (pd[29] >> 16) | (pd[29] << 16);
-                            break;
-
-                        case PROPDEF_OBJECTIVE_START:
-                            pd[2] = (pd[2] >> 16) | (pd[2] << 16);
-                            w = pd[3];
-                            pd[3] = (w >> 24) | ((w >> 8) & 0xff00) | ((w & 0xff00) << 8) | (w << 24);
-                            break;
-
-                        case PROPDEF_WATCH_MENU_OBJECTIVE_TEXT:
-                            pd[2] = (pd[2] >> 16) | (pd[2] << 16);
-                            break;
-
-                        /* GUARD_ATTRIBUTE word 2 (unk8 u16 / unkA s8 /
-                         * GrenadeProb s8) was emitted raw, so GrenadeProb read
-                         * as 0 on PC. Fully byte-reverse it (unk8/unkA are
-                         * always 0, so their order doesn't matter). */
-                        case PROPDEF_GUARD_ATTRIBUTE:
-                            w = pd[2];
-                            pd[2] = (w >> 24) | ((w >> 8) & 0xff00) | ((w & 0xff00) << 8) | (w << 24);
-                            break;
-                    }
-
+                    portSetupFixPropDefWords(((PropDefHeaderRecord *) pd)->type, pd);
                     pd += sizepropdef((PropDefHeaderRecord *) pd);
                 }
             }
         }
-#ifdef PORT_LP64
-        if (g_portSetupFromRom)
-        {
-            /* PORT: the setup's records are N64-layout words (4-byte pointers); expand them to
-             * the host structs now that their bytes are fixed, and step by host strides from
-             * here on (sizepropdef). */
-            extern u32 *portSetupExpandPropdefs(const u32 *wire);
-            u32 *expanded = portSetupExpandPropdefs((const u32 *) g_CurrentSetup.propDefs);
-
-            if (expanded != NULL)
-            {
-                g_CurrentSetup.propDefs = (PropDefHeaderRecord *) expanded;
-                g_portPropdefsHost = 1;
-            }
-        }
-#endif
-#endif
 
         // Pad names and bound names are optional. An offset of 0 means absent.
+        if (local_stage->padnames != 0)
         {
-            u32 padname_off = g_portSetupFromRom ? ((u32 *) local_stage)[8]
-                                                 : (u32) (uintptr_t) local_stage->padnames;
-            u32 boundname_off = g_portSetupFromRom ? ((u32 *) local_stage)[9]
-                                                   : (u32) (uintptr_t) local_stage->boundpadnames;
-
-            if (padname_off != 0)
-            {
-                if (PORT_PNAME_HOSTCOPY)
-                {
-                    /* PORT: the wire table is 4-byte offsets; the host pname is 8 bytes and the
-                     * promote loop below writes pointers in place, which ran over the data that
-                     * follows the table (the patrol path waypoints). Host copy, raw offsets kept. */
-                    static pname s_PadNames[1024];
-                    u32 *wn = (u32 *) ((u8 *) local_stage + padname_off);
-                    int nn;
-
-                    for (nn = 0; nn < 1023 && wn[nn] != 0; nn++)
-                    {
-                        s_PadNames[nn].p = (char *) (uintptr_t) wn[nn];
-                    }
-                    s_PadNames[nn].p = NULL;
-                    g_CurrentSetup.padnames = s_PadNames;
-                }
-                else
-                {
-                    g_CurrentSetup.padnames = SETUP_PROMOTE(local_stage, padname_off);
-                }
-            }
-            else
-            {
-                g_CurrentSetup.padnames = NULL;
-            }
-
-            if (boundname_off != 0)
-            {
-                if (PORT_PNAME_HOSTCOPY)
-                {
-                    static pname s_BoundNames[1024];
-                    u32 *wn = (u32 *) ((u8 *) local_stage + boundname_off);
-                    int nn;
-
-                    for (nn = 0; nn < 1023 && wn[nn] != 0; nn++)
-                    {
-                        s_BoundNames[nn].p = (char *) (uintptr_t) wn[nn];
-                    }
-                    s_BoundNames[nn].p = NULL;
-                    g_CurrentSetup.boundpadnames = s_BoundNames;
-                }
-                else
-                {
-                    g_CurrentSetup.boundpadnames = SETUP_PROMOTE(local_stage, boundname_off);
-                }
-            }
-            else
-            {
-                g_CurrentSetup.boundpadnames = NULL;
-            }
+            g_CurrentSetup.padnames = SETUP_PROMOTE(local_stage, local_stage->padnames);
+        }
+        else
+        {
+            g_CurrentSetup.padnames = NULL;
         }
 
-        if (!g_portSetupFromRom && g_CurrentSetup.pathwaypoints)
+        if (local_stage->boundpadnames != 0)
+        {
+            g_CurrentSetup.boundpadnames = SETUP_PROMOTE(local_stage, local_stage->boundpadnames);
+        }
+        else
+        {
+            g_CurrentSetup.boundpadnames = NULL;
+        }
+
+        if (g_CurrentSetup.pathwaypoints)
         {
             for (i1 = 0; g_CurrentSetup.pathwaypoints[i1].padID >= 0; i1++)
             {
@@ -2417,7 +1752,7 @@ void proplvreset2(enum LEVELID stageId)
             }
         }
 
-        if (!g_portSetupFromRom && g_CurrentSetup.waypointgroups)
+        if (g_CurrentSetup.waypointgroups)
         {
             for (i2 = 0; g_CurrentSetup.waypointgroups[i2].neighbours; i2++)
             {
@@ -2427,7 +1762,6 @@ void proplvreset2(enum LEVELID stageId)
         }
 
         // Convert ailist pointers a.k.a. Action Blocks from file-local to proper pointers
-        if (!g_portSetupFromRom)
         {
             AIListRecord *ailists = g_CurrentSetup.ailists;
             if (ailists)
@@ -2436,6 +1770,89 @@ void proplvreset2(enum LEVELID stageId)
                 {
                     g_CurrentSetup.ailists[i3].ailist = SETUP_PROMOTE(local_stage, g_CurrentSetup.ailists[i3].ailist);
                 }
+                if (stageId == LEVELID_TRAIN)
+                {   /* PORT: the "Train: Xenia adds time" Fix. Train's bomb
+                     * script (AI list 0x1003) takes its long 30 s path when
+                     * Natalya (0x46) or Xenia (0x48) is gone. The US setup
+                     * tests only "does not exist", which a corpse never passes;
+                     * PAL and JP also test "dying or dead" (assets/obseg/setup
+                     * e/j vs u). Flipping the two US opcodes 0x31 -> 0x30 gives
+                     * the PAL/JP result: 0x30 keeps 0x31's !chr branch, and a
+                     * chr's model and chrnum are cleared together. Written both
+                     * ways on every load (the compiled-in list is static data),
+                     * and only where the bytes match, so other data is left
+                     * alone. */
+
+                    for (i3 = 0; g_CurrentSetup.ailists[i3].ailist != 0; i3++)
+                    {
+                        if (g_CurrentSetup.ailists[i3].ID == 0x1003)
+                        {
+                            u8 *p = (u8 *) g_CurrentSetup.ailists[i3].ailist;
+                            const u8 op = portFixXeniaTime() ? 0x30 : 0x31;
+                            s32 k;
+
+                            for (k = 0; k < 48; k++)
+                            {
+                                if ((p[k] == 0x30 || p[k] == 0x31) && p[k + 1] == 0x46 && p[k + 2] == 0x02
+                                    && (p[k + 3] == 0x30 || p[k + 3] == 0x31) && p[k + 4] == 0x48 && p[k + 5] == 0x35)
+                                {
+                                    p[k] = op;
+                                    p[k + 3] = op;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (stageId == LEVELID_CRADLE)
+                {   /* PORT: the "Cradle: Trevelyan floats" Fix (Wreck's patch,
+                     * 2026-11-06). Trevelyan's AI list 0x0410, after
+                     * chr_try_teleporting_to_pad succeeds, prints "back" and
+                     * jumps straight to list 0x1604; he can be left floating.
+                     * Wreck's edit inserts ai_sleep (0x03) before the jump so
+                     * the teleport settles for a tick, and drops the debug
+                     * text's 'k' to keep the list's length:
+                     *   ad 'b' 'a' 'c' 'k' 0a 00 05 fd 04 16  (shipped)
+                     *   ad 'b' 'a' 'c' 0a 00 03 05 fd 04 16  (fixed)
+                     * Written both ways on every load, and only where the
+                     * bytes match, as the Train Fix. */
+                    static const u8 shipped[11] = { 0xad, 'b', 'a', 'c', 'k', 0x0a, 0x00, 0x05, 0xfd, 0x04, 0x16 };
+                    static const u8 fixed[11]   = { 0xad, 'b', 'a', 'c', 0x0a, 0x00, 0x03, 0x05, 0xfd, 0x04, 0x16 };
+
+                    for (i3 = 0; g_CurrentSetup.ailists[i3].ailist != 0; i3++)
+                    {
+                        if (g_CurrentSetup.ailists[i3].ID == 0x0410)
+                        {
+                            u8 *p = (u8 *) g_CurrentSetup.ailists[i3].ailist;
+                            const u8 *want = portFixCradleTrev() ? fixed : shipped;
+                            s32 lim = 120;
+                            s32 k;
+
+                            for (k = 0; g_CurrentSetup.ailists[k].ailist != 0; k++)
+                            {   /* stay inside this list - up to whichever list follows it in
+                                 * memory (not the table's next: ai_15 is followed by ai_19);
+                                 * a mod's shorter 0x0410 (Fable review) */
+                                const u8 *q = (const u8 *) g_CurrentSetup.ailists[k].ailist;
+
+                                if (q > p && q - p - 11 < lim)
+                                {
+                                    lim = (s32) (q - p) - 11;
+                                }
+                            }
+                            for (k = 0; k < lim; k++)
+                            {
+                                if (memcmp(&p[k], shipped, 11) == 0 || memcmp(&p[k], fixed, 11) == 0)
+                                {
+                                    memcpy(&p[k], want, 11);
+                                    if (getenv("GE_CRADLEDBG")) { fprintf(stderr, "ge: cradle patch at %d of %d sleep=%d\n", (int) k, (int) lim, (int) (p[k + 6] == 0x03)); }
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -2443,10 +1860,7 @@ void proplvreset2(enum LEVELID stageId)
         {
             for (i3 = 0; g_CurrentSetup.patrolpaths[i3].waypoints != NULL; i3++)
             {
-                if (!g_portSetupFromRom)
-                {
-                    g_CurrentSetup.patrolpaths[i3].waypoints = SETUP_PROMOTE(local_stage, g_CurrentSetup.patrolpaths[i3].waypoints);
-                }
+                g_CurrentSetup.patrolpaths[i3].waypoints = SETUP_PROMOTE(local_stage, g_CurrentSetup.patrolpaths[i3].waypoints);
 
                 for (i5 = 0; g_CurrentSetup.patrolpaths[i3].waypoints[i5] >= 0; i5++)
                 {
@@ -2457,6 +1871,11 @@ void proplvreset2(enum LEVELID stageId)
             }
         }
 
+        {   /* the level mirrored (port/src/level_mirror.c): before a pad is scaled or finds its tile */
+            extern void portLevelMirrorPads(void);
+
+            portLevelMirrorPads();
+        }
         if (g_CurrentSetup.pads)
         {
             struct PadRecord *pad;
@@ -2466,10 +1885,7 @@ void proplvreset2(enum LEVELID stageId)
 
             for (; pad->plink != NULL; pad++)
             {
-                if (!g_portSetupFromRom)
-                {
-                    pad->plink = SETUP_PROMOTE(local_stage, pad->plink);
-                }
+                pad->plink = SETUP_PROMOTE(local_stage, pad->plink);
                 pad->pos.f[0] *= roompos_1;
                 pad->pos.f[1] *= roompos_1;
                 pad->pos.f[2] *= roompos_1;
@@ -2487,18 +1903,6 @@ void proplvreset2(enum LEVELID stageId)
                     }
                 }
 #else
-                {
-                    static s32 said;
-                    extern char *getenv(const char *);
-                    if (said < (getenv("GE_PADLOG") != NULL ? 1000 : 8)) { /* GE_PADLOG=1: every pad (position sweeps) */
-                        extern void portConLogf(const char *fmt, ...);
-                        said++;
-                        portConLogf("ge: pad[%d] pad=%p plink=%p stan=%p pos=%g,%g,%g base=%p\n",
-                                (s32) (pad - g_CurrentSetup.pads), (void *) pad, (void *) pad->plink,
-                                (void *) pad->stan, pad->pos.f[0], pad->pos.f[1], pad->pos.f[2],
-                                (void *) local_stage);
-                    }
-                }
                 init_pathtable_something(pad, pad->plink, &pad->stan);
 #endif
 
@@ -2518,12 +1922,9 @@ void proplvreset2(enum LEVELID stageId)
                 /** Ugly matching hack. 
                 *   TODO: investigate if there's a way to get rid of this.
                 */
-                if ((!g_portSetupFromRom) && (((u32) local_stage) ^ 0) + ((u32)vol->plink));
+                if ((((u32) local_stage) ^ 0) + ((u32)vol->plink));
 
-                if (!g_portSetupFromRom)
-                {
-                    vol->plink = SETUP_PROMOTE(local_stage, vol->plink);
-                }
+                vol->plink = SETUP_PROMOTE(local_stage, vol->plink);
                 vol->pos.f[0] *= roompos_2;
                 vol->pos.f[1] *= roompos_2;
                 vol->pos.f[2] *= roompos_2;
@@ -2575,11 +1976,11 @@ void proplvreset2(enum LEVELID stageId)
 
         // PD rejoins here
 
+        { extern void portLevelMirrorCheck(void); portLevelMirrorCheck(); }   /* GE_LEVELCHECK (level_mirror.c) */
 #ifdef GE_MODDED_CHEATS
         /* The bot count sizes the chr and animated-model pools just below. */
         modMpBotsApplyPortSettings();
 #endif
-
         if (withchrs)
         {
             alloc_init_GUARDdata_entries(load_proptype(PROPDEF_GUARD));
@@ -2619,8 +2020,8 @@ void proplvreset2(enum LEVELID stageId)
 
 #ifdef GE_MODDED_CHEATS
         /* Two exact-sized animated model instances per Simulant: one living
-         * bot and one corpse that can overlap its respawn. */
-        if (gamemode == GAMEMODE_MULTI)
+         * bot and one corpse that can overlap its respawn (never in Co-Op). */
+        if (gamemode == GAMEMODE_MULTI && get_scenario() != SCENARIO_COOP)
         {
             numAnimatedObjects += modMpBotsGetCount() * 2;
         }
@@ -2651,9 +2052,11 @@ void proplvreset2(enum LEVELID stageId)
              * - don't load on 4 players
              * - don't load in multiplayer
              */
-            if (MP_RULES())
+            if (portRegimeCount() >= 2 && !portCoopActive())   /* Co-Op loads what solo loads */
             {
-                flags |= 1 << (getPlayerCount() + 20);
+                /* PORT: the setup flags have bits for 2P/3P/4P only (0x400000..0x1000000); 5-8 online seats are "4P" - above
+                 * that the shift lands on THROWTHROUGH and the one-way locks */
+                flags |= 1 << (((getPlayerCount() > MAX_LOCAL_PLAYERS) ? MAX_LOCAL_PLAYERS : getPlayerCount()) + 20);
             }
 
             phead = g_CurrentSetup.propDefs;
@@ -2661,28 +2064,9 @@ void proplvreset2(enum LEVELID stageId)
 
             while ((i1 = phead->type) != PROPDEF_END)
             {
-#ifndef TARGET_N64
                 {
-                    extern void portHwNotePropdef(s32 type);
                     portHwNotePropdef(phead->type); /* tickhz=hw stage-load setup work (frametiming.c) */
                 }
-#endif
-#ifndef TARGET_N64
-                {
-                    extern char *getenv(const char *);
-                    extern void portConLogf(const char *fmt, ...);
-                    static s32 tdbg = -1;
-                    static char seq[3000];
-                    static s32 sl;
-                    if (tdbg < 0) tdbg = getenv("GE_PDEFSEQ") != NULL;
-                    if (tdbg)
-                    {
-                        if (pdefIndex == 0) sl = 0;
-                        if (sl < 2900) sl += snprintf(seq + sl, sizeof(seq) - sl, "%d ", (int) phead->type);
-                        if (phead->type == PROPDEF_DOOR_SCALE || pdefIndex == 40) portConLogf("ge: pdefseq at index %d: %s\n", (int) pdefIndex, seq);
-                    }
-                }
-#endif
                 switch (phead->type)
                 {
                     case PROPDEF_GUARD_ATTRIBUTE:
@@ -2719,30 +2103,22 @@ void proplvreset2(enum LEVELID stageId)
                         break;
                     case PROPDEF_DOOR_SCALE:
                         g_DoorScale = ((struct GlobalDoorScaleRecord *) phead)->Scale / M_U16_MAX_VALUE_F;
-#ifdef PORT_LP64
-                        if (g_DoorScale < 0.1f || g_DoorScale > 10.0f)
-                        {
-                            /* PORT: the record's Scale word comes through unswapped in the expanded
-                             * setup (read as 0x19000000 -> 6400.0) and stretched every door pad's
-                             * bbox, leaving doors solid but invisible. A sane scale is about 1. */
-                            g_DoorScale = 1.0f;
-                        }
-#endif
-#ifndef TARGET_N64
-                        {
-                            extern void portConLogf(const char *fmt, ...);
-                            const u32 *rw = (const u32 *) phead;
-                            portConLogf("ge: door scale record: words %08x %08x %08x -> g_DoorScale=%g (sizeof header %d)\n", rw[0], rw[1], rw[2], (double) g_DoorScale, (int) sizeof(struct PropDefHeaderRecord));
-                        }
-#endif
                         break;
                     case PROPDEF_COLLECTABLE:
+                        if (portOrthoActive())
+                        {   /* GE_ORTHO map captures (harness_ortho.c): no pickups on the map (Murk 2026-11-19) */
+                            break;
+                        }
                         if (withchrs && (!(((struct WeaponObjRecord *) phead)->flags2 & flags)))
                         {
                             weaponAssignToHome(stageId, (struct WeaponObjRecord *) phead, pdefIndex);
                         }
                         break;
                     case PROPDEF_KEY:
+                        if (portOrthoActive())
+                        {   /* GE_ORTHO: no pickups */
+                            break;
+                        }
                         if (withchrs && (!(((struct KeyRecord *) phead)->flags2 & flags)))
                         {
                             setupKey(stageId, (struct ObjectRecord *) phead, pdefIndex);
@@ -2787,16 +2163,14 @@ void proplvreset2(enum LEVELID stageId)
                     case PROPDEF_ARMOUR:
                     {
                         struct BodyArmourRecord *pdef_ba = (struct BodyArmourRecord *) phead;
-#ifndef TARGET_N64
                         /* No Armor (Multiplayer Options): don't create armour
                          * pickups, the same way a difficulty-excluded object is
                          * left out above (its prop stays NULL). */
-                        extern s32 portMpNoArmorActive(void); /* video.c */
-                        if (portMpNoArmorActive())
+                        if (portMpNoArmorActive() || portOrthoActive()   /* GE_ORTHO: no pickups */
+                            || portCartArmourOff())   /* the cart's own "no body armour" option (cartconst.c) */
                         {
                             break;
                         }
-#endif
 #ifndef VERSION_US
                         if (withobjs && (((pdef_ba->flags2 & flags) == 0) || j_text_trigger)) // JP: armour setup also proceeds when
                                                                                               // j_text_trigger is set
@@ -2832,16 +2206,13 @@ void proplvreset2(enum LEVELID stageId)
                                     up.z -= 10.0f * pad3d->up.z;
 
                                     ((struct TintedGlassRecord *) phead)->portalnum = sub_GAME_7F0B9E04(&up, &up2);
-#ifndef TARGET_N64
                                     { /* glass-portal audit: pad, derived portal (-1 = none) */
-                                        extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
                                         f32 v[3];
                                         v[0] = (f32) ((struct TintedGlassRecord *) phead)->pad;
                                         v[1] = (f32) ((struct TintedGlassRecord *) phead)->portalnum;
                                         v[2] = (f32) ((struct TintedGlassRecord *) phead)->flags2;
                                         ge_dbg_vec("glassportal pad/portal/flags2", v, 3);
                                     }
-#endif
                                     ((struct TintedGlassRecord *) phead)->unk90 = (*((s32 *) (&((struct TintedGlassRecord *) phead)->unk90))) / M_U16_MAX_VALUE_F;
                                 }
                             }
@@ -2867,7 +2238,12 @@ void proplvreset2(enum LEVELID stageId)
                         s32 ammoqty = 1;
                         s32 i9;
 
-                        if (MP_RULES())
+                        if (portOrthoActive())
+                        {   /* GE_ORTHO: no pickups */
+                            break;
+                        }
+
+                        if (portRegimeCount() >= 2 && !portCoopActive())
                         {
                             struct s_mp_weapon_set *mpweapon = &getPtrMPWeaponSetData()[lastmpweaponnum];
                             
@@ -3061,15 +2437,12 @@ void proplvreset2(enum LEVELID stageId)
                     {
                         struct ObjectRecord *pdef_obj = (struct ObjectRecord *) phead;
 
-                        /* PORT: propdefs are 32-bit N64 records, so their
-                         * pointer slots read as garbage through the host
-                         * ObjectRecord; only link real pool props. */
-                        if (chrpropIsPoolProp(pdef_obj->prop) && (pdef_obj->flags & PROPFLAG_INSIDEANOTHEROBJ))
+                        if (pdef_obj->prop && (pdef_obj->flags & PROPFLAG_INSIDEANOTHEROBJ))
                         {
                             u32 offset = pdef_obj->pad;
                             struct ObjectRecord *inobj = setupCommandGetObject(stageId, offset + pdefIndex);
 
-                            if (inobj && chrpropIsPoolProp(inobj->prop))
+                            if (inobj && inobj->prop)
                             {
                                 pdef_obj->runtime_bitflags |= RUNTIMEBITFLAG_HASOWNER;
                                 modelSetScale(pdef_obj->model, pdef_obj->model->scale);
@@ -3235,13 +2608,8 @@ void proplvreset2(enum LEVELID stageId)
         modelmgrAllocateAnimModelSlots(0);
     }
 
-#ifndef TARGET_N64
     portLintSetup();
     portPropDump();
-#endif
 
     alloc_false_GUARDdata_to_exec_global_action();
 }
-
-
-

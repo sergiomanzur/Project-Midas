@@ -8,9 +8,10 @@
 
 #include <stdint.h>
 
-typedef int32_t s32;
-typedef long long s64; /* PR/ultratypes.h spells it this way (int64_t is 'long' on arm64) */
-typedef uint32_t u32;
+/* Spelled like ultratypes.h (int64_t is `long` on LP64, which would clash). */
+typedef int s32;
+typedef long long s64;
+typedef unsigned int u32;
 
 #define LOGFLAG_SHOWMSG 0x100
 

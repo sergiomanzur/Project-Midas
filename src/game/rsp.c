@@ -268,9 +268,6 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
     osWritebackDCacheAll();
 
     /* start graphic task */
-#ifdef TARGET_N64
-    osSendMesg(sched_cmdQ, (OSMesg)sctask, OS_MESG_BLOCK);
-#else
     /* PC (docs/port/phase2-decisions.md D8): the scheduler thread never
      * runs; submit the task directly. This send is the entire graphics
      * pipeline's entry - dropping it silently loses every frame. */
@@ -278,15 +275,10 @@ void rspGfxTaskStart(Gfx *firstGdl, Gfx *gdl, s32 arg2, OSMesg rspReplyMsg)
         extern void schedSubmitTask(OSScTask *t);
         schedSubmitTask(sctask);
     }
-#endif
     
     // Toggles the g_gfxTaskSettingsList to point to altnerate tasks.
     // Depends on first assignment taking place (g_gfxTaskSettingsList = g_gfxTaskSettings[0]).
     // Not a typo, but probably not best practice.
-    /* PORT: the XOR trick went through u32, which truncates the pointer on a
-     * 64-bit host; video_related_8 then wrote ->cfb through a wild
-     * GfxInfo_s*. Plain compare-and-swap instead. */
-    g_gfxTaskSettingsList = (g_gfxTaskSettingsList == &g_gfxTaskSettings[0])
-            ? &g_gfxTaskSettings[1] : &g_gfxTaskSettings[0];
+    g_gfxTaskSettingsList = (struct GfxInfo_s *)((uintptr_t)g_gfxTaskSettingsList ^ (uintptr_t) &g_gfxTaskSettings[0] ^ (uintptr_t) &g_gfxTaskSettings[1]);
 }
 

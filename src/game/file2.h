@@ -26,9 +26,6 @@ extern ChrRecord *g_CurModelChr;
 
 u8 fileGetBondForFolder(u32 folder);
 void fileValidateSaves(void);
-/* PORT: this had no prototype, so callers (front.c's cheat menu) passed it
- * through an implicit int return and the save pointer was truncated. */
-save_data *fileGetSaveForFoldernum(u32 folder);
 bool fileGetIsCheatUnlocked(save_data *save, s32 cheat);
 STAGESTATUS fileIsStageUnlockedAtDifficulty(s32 foldernum, LEVEL_SOLO_SEQUENCE levelid, DIFFICULTY difficulty);
 void fileUnlockStageInFolderAtDifficulty(s32 foldernum, LEVEL_SOLO_SEQUENCE levelid, DIFFICULTY difficulty, s32 newtime);
@@ -40,5 +37,12 @@ void fileGetHighestStageDifficultyCompletedForFolder(s32 foldernum, LEVEL_SOLO_S
 bool check_aztec_completed_any_folder_secret_00(void);
 bool fileIsEgyptCompletedOn00AnyFolder(void);
 LEVEL_SOLO_SEQUENCE fileGetHighestStageUnlockedAnyFolder(void);
+
+/* PORT: prototypes for file2.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+save_data *fileGetSaveForFoldernum(u32 folder);
+bool fileIsCradleCompletedForFolder(s32 folder);
+bool fileIsAztecCompletedOnSecretOr00ForFolder(s32 folder);
+bool fileIsEgyptCompletedOn00ForFolder(int foldernum);
+bool fileIsCradleCompletedAnyFolder(void);
 
 #endif

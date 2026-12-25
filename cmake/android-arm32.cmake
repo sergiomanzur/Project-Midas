@@ -5,7 +5,7 @@
 #
 #   cmake -B build_android32 -G Ninja \
 #         -DCMAKE_TOOLCHAIN_FILE=cmake/android-arm32.cmake \
-#         -DGE_VIDEO=ON -DGE_ANDROID_ARM32_RELAXED_TYPES=ON
+#         -DGE_VIDEO=ON
 set(CMAKE_SYSTEM_NAME Android)
 set(CMAKE_SYSTEM_VERSION 26)
 set(CMAKE_ANDROID_ARCH_ABI armeabi-v7a)

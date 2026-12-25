@@ -2,6 +2,7 @@
 #include <boss.h>
 #include "objective.h"
 #include "objective_status.h"
+#include "port_game.h"
 
 
 
@@ -24,6 +25,9 @@ void something_with_stage_objectives(void)
         for (i = 0; i < OBJECTIVES_MAX; i++)
         {
             objectiveStatuses[i] = OBJECTIVESTATUS_INCOMPLETE;
+        }
+        {
+            portObjectiveSnapshotForget();   /* a new stage's objectives */
         }
     }
 

@@ -33,7 +33,7 @@ public class MidasActivity extends SDLActivity {
 
     @Override
     protected String[] getLibraries() {
-        return new String[]{"SDL2", "main"};
+        return new String[]{"SDL3", "main"};
     }
 
     @Override

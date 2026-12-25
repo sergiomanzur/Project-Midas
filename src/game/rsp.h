@@ -14,7 +14,11 @@
  */ 
 struct GfxInfo_s {
     OSScTask task;
+#ifndef TARGET_N64
+    void *cfb;
+#else
     u32 cfb;
+#endif
     u32 unk5C;
 };
 

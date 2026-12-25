@@ -6,7 +6,7 @@
 #         -DGE_VIDEO=ON
 #
 # ANDROID_NDK_HOME (or ANDROID_NDK_ROOT) selects the NDK; the API level is the
-# minimum the port targets (26 = Android 8.0, required by SDL2 2.30).
+# minimum the port targets (26 = Android 8.0, supported by SDL3 3.4.18).
 set(CMAKE_SYSTEM_NAME Android)
 set(CMAKE_SYSTEM_VERSION 26)
 set(CMAKE_ANDROID_ARCH_ABI arm64-v8a)

@@ -8,17 +8,25 @@
 #define MODEL_SPARE_SLOTS          30
 #define ANIM_MODEL_SPARE_SLOTS     10
 
-/* PORT: rwdata records with pointers are twice as large on a 64-bit host
- * (and numRecords counts 4-byte cells), so the N64 spare capacities no longer
- * fit a character model and modelmgrInstantiateModel* returned NULL. */
-#if UINTPTR_MAX > 0xFFFFFFFFu
-#define RWDATA_SPARE_SCALE 2
-#else
-#define RWDATA_SPARE_SCALE 1
-#endif
+/* PORT: retail sized a spare slot's rwdata for the biggest model retail can
+ * build - 0x8c records is Bond's body plus a head (the DEBUG builds'
+ * "increase OISAVESIZE" warning fires at the same 140). A mod is not bound by
+ * that: Goldfinger's gunbarrel Bond is two whole character models bolted
+ * together (CsoloZ 79 nodes + CgalorepilotZ 82 as the "head") = 198 records,
+ * no slot fits it, and modelmgrInstantiateModelWithAnim returns NULL into
+ * callers that never check. The extra room costs ~33 KB of the stage bank on
+ * a 64 MB arena, so take it.
+ * rwdata is counted in words of sizeof(record), and the DLCOLLISION and
+ * HEAD records hold pointers, so a model needs up to twice the words on x64
+ * (Bond in the gun barrel is 99 on N64, 153 on x64): scale by pointer size. */
+#define MODEL_SPARE_RWDATALEN      (0x80 * (sizeof(void *) / 4))
+#define ANIM_MODEL_SPARE_RWDATALEN (0x200 * (sizeof(void *) / 4))
 
-#define MODEL_SPARE_RWDATALEN      (0x14 * RWDATA_SPARE_SCALE)
-#define ANIM_MODEL_SPARE_RWDATALEN (0x8c * RWDATA_SPARE_SCALE)
+/* PORT: the spare (run-time) model slots this stage. Every model made after
+ * the setup is placed - a gun handed to a guard, a dropped gun, a spawned
+ * prop - takes one of these: setup slots carry no rwdata of their own, so
+ * modelmgrInstantiateModel never reuses them outside the level reset. Rare's 30. */
+#define PORT_MODEL_SPARE_SLOTS MODEL_SPARE_SLOTS
 
 
 void modelmgrResetSlotCounts(void)
@@ -42,7 +50,7 @@ void modelmgrAllocateModelSlots(s32 numobjs)
 {
     s32 i;
 
-    g_MaxModelSlots = numobjs + MODEL_SPARE_SLOTS;
+    g_MaxModelSlots = numobjs + PORT_MODEL_SPARE_SLOTS;
     
     g_ModelSlots = mempAllocBytesInBank(g_MaxModelSlots * sizeof(struct ModelSlot), MEMPOOL_STAGE);
 

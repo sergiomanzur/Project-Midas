@@ -8,18 +8,30 @@
  * every registered scheduler client (boss.c's main loop blocks on exactly
  * that message).
  *
- * Null renderer for now: tasks complete instantly and their display lists
- * are only counted; Phase 3 hands them to the fast3d interpreter here.
+ * A GE_VIDEO build hands each task's display list to the fast3d interpreter
+ * (video.c, or its render thread); a headless build completes it at once and
+ * only counts it. Also here: the pump's frame pacing and tick clocks, and the
+ * two arenas (memp, and the high one the 64-bit build keeps inside the
+ * display-list window).
  */
 #include <ultra64.h>
+#include "port_video.h"
+#include "port_sched.h"
+#include "port_audio.h"
+#include "port_util.h"
+#include "port_hostptr.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <errno.h>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#endif
+#if defined(__ANDROID__) && UINTPTR_MAX > 0xFFFFFFFFu
+#include <link.h>
 #endif
 #include "sched.h"
 #include "game/frametiming.h"   /* portTickHz: GE_TICKHZ pump rate */
@@ -39,57 +51,351 @@ extern void portConLogf(const char *fmt, ...);
  * which cost a Dam render crash when a converted-GDL pointer collided
  * with the installed BG-vertex segment 0x0E). Never free()able.
  */
-/* One reservation attempt at a hinted high address. Returns NULL on miss. */
-#ifndef MAP_FIXED_NOREPLACE
-#define MAP_FIXED_NOREPLACE 0x100000 /* Linux 4.17+; ignored by older kernels */
+/* The DL window (docs/port/sdl3-x64-migration.md 1.4): every byte a display
+ * list or a u32 pointer field can reference lives in [0x10000000, 0x80000000),
+ * so a 32-bit word is always the pointer. On 64-bit the arenas and the ROM are
+ * pinned inside it and anything else is fatal; 32-bit keeps the old ">= 0x10000000"
+ * rule (its stack and mmap results sit above 2 GB on Linux). */
+#define PORT_DL_WINDOW_LO 0x10000000u
+#if defined(__ANDROID__) && UINTPTR_MAX > 0xFFFFFFFFu
+/* Top 128 MB [0x78000000, 0x80000000) is reserved for the PIC libmain.so DSO
+ * tag bridge (port_hostptr.h); all mmap arenas stay in [0x10000000, 0x78000000). */
+#define PORT_DL_WINDOW_HI PORT_DSO_TAG_LO
+#else
+#define PORT_DL_WINDOW_HI 0x80000000u
+#endif
+#if UINTPTR_MAX > 0xFFFFFFFFu
+#define PORT_PIN64 1
+#else
+#define PORT_PIN64 0
+#endif
+#if !defined(_WIN32) && !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000 /* Linux 4.17+; older kernels ignore it and the result is checked below */
 #endif
 
-/* The game stores host addresses in 32-bit slots (osPiStartDma's u32 devAddr,
- * memp's s32 pool starts, u32 display-list words). On a 64-bit host "above the
- * N64 segment range" is not enough: the arena must also stay below the 2 GB
- * line, or every truncation becomes a wild pointer. On 32-bit this is a no-op
- * (the whole address space already satisfies it). */
-static int portAllocAddrOk(void *p)
+#if defined(__ANDROID__) && UINTPTR_MAX > 0xFFFFFFFFu
+uintptr_t g_PortLibLo;
+uintptr_t g_PortLibHi;
+
+struct PortDsoSearch {
+    uintptr_t probe;
+    uintptr_t lo;
+    uintptr_t hi;
+    int found;
+};
+
+static int portAndroidDsoPhdrCb(struct dl_phdr_info *info, size_t size, void *data)
+{
+    struct PortDsoSearch *s = (struct PortDsoSearch *) data;
+    uintptr_t min_v = ~(uintptr_t) 0;
+    uintptr_t max_v = 0;
+    int hit = 0;
+    int i;
+
+    (void) size;
+    for (i = 0; i < info->dlpi_phnum; i++)
+    {
+        const ElfW(Phdr) *ph = &info->dlpi_phdr[i];
+        uintptr_t lo, hi;
+
+        if (ph->p_type != PT_LOAD || ph->p_memsz == 0)
+        {
+            continue;
+        }
+        lo = (uintptr_t) info->dlpi_addr + (uintptr_t) ph->p_vaddr;
+        hi = lo + (uintptr_t) ph->p_memsz;
+        if (lo < min_v) min_v = lo;
+        if (hi > max_v) max_v = hi;
+        if (s->probe >= lo && s->probe < hi)
+        {
+            hit = 1;
+        }
+    }
+    if (hit)
+    {
+        s->lo = min_v;
+        s->hi = max_v;
+        s->found = 1;
+        return 1;
+    }
+    return 0;
+}
+
+__attribute__((constructor(101)))
+void portAndroidDsoRangeInit(void)
+{
+    struct PortDsoSearch s;
+
+    if (g_PortLibHi != 0)
+    {
+        return;
+    }
+    memset(&s, 0, sizeof(s));
+    s.probe = (uintptr_t) &portAndroidDsoRangeInit;
+    dl_iterate_phdr(portAndroidDsoPhdrCb, &s);
+    if (!s.found || s.hi <= s.lo || (s.hi - s.lo) > (PORT_DSO_TAG_HI - PORT_DSO_TAG_LO))
+    {
+        fprintf(stderr, "ge: FATAL: libmain.so VA span invalid (%p..%p, max %u MB)\n",
+                (void *) s.lo, (void *) s.hi, (unsigned) ((PORT_DSO_TAG_HI - PORT_DSO_TAG_LO) >> 20));
+        exit(1);
+    }
+    g_PortLibLo = s.lo;
+    g_PortLibHi = s.hi;
+}
+
+uint32_t portPtrToWord32(const void *p)
+{
+    const uintptr_t a = (uintptr_t) p;
+
+    /* Any value already in 32 bits passes straight through:
+     * - NULL / N64 segmented words (0x0Sxxxxxx)
+     * - pinned arena addresses [0x10000000, 0x78000000)
+     * - already-tagged DSO words [0x78000000, 0x80000000)
+     * - 32-bit GBI immediates via gImmp1/gImmp21/gMoveWd (e.g. NUML(1)=0x80000040,
+     *   fog/clip factors, fill colors) */
+    if (a <= 0xFFFFFFFFu)
+    {
+        return (uint32_t) a;
+    }
+    if (g_PortLibHi == 0)
+    {
+        portAndroidDsoRangeInit();
+    }
+    if (a >= g_PortLibLo && a < g_PortLibHi)
+    {
+        return PORT_DSO_TAG_LO + (uint32_t) (a - g_PortLibLo);
+    }
+    /* Negative s32 immediate sign-extended to 64 bits via GBI_PTRWORD(dat). */
+    if ((a >> 32) == 0xFFFFFFFFu)
+    {
+        return (uint32_t) a;
+    }
+    portConLogf("ge: FATAL: portPtrToWord32: pointer %p outside pinned window [0x%08X,0x%08X) and libmain.so [%p,%p)\n",
+            p, (unsigned) PORT_DL_WINDOW_LO, (unsigned) PORT_DL_WINDOW_HI,
+            (void *) g_PortLibLo, (void *) g_PortLibHi);
+    exit(1);
+}
+
+void *portWord32ToPtr(uint32_t w)
+{
+    if (PORT_IS_DSO_TAG(w))
+    {
+        if (g_PortLibHi == 0)
+        {
+            portAndroidDsoRangeInit();
+        }
+        return (void *) (g_PortLibLo + (uintptr_t) (w - PORT_DSO_TAG_LO));
+    }
+    return (void *) (uintptr_t) w;
+}
+#endif
+
+/* Is [p, p+size) usable as DL memory on this build? */
+static int portAllocHighOk(const void *p, u32 size)
 {
     uintptr_t a = (uintptr_t) p;
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    return a >= 0x10000000u && a < 0x80000000u;
+
+    if (p == NULL || a < PORT_DL_WINDOW_LO)
+    {
+        return 0;
+    }
+    return PORT_PIN64 ? (a < PORT_DL_WINDOW_HI && PORT_DL_WINDOW_HI - a >= size) : 1;
+}
+
+/* Give a reservation back (a hint that landed outside the window). */
+static void portAllocHighDrop(void *p, u32 size)
+{
+#ifdef _WIN32
+    (void) size;
+    VirtualFree(p, 0, 0x8000 /* MEM_RELEASE */);
 #else
-    return a >= 0x10000000u;
+    munmap(p, size);
 #endif
 }
 
+/* One reservation attempt at a hinted high address. Returns NULL on miss.
+ * The caller keeps hint + size inside the window; Windows honours an explicit
+ * base or fails, Linux is asked for exactly the hint (MAP_FIXED_NOREPLACE)
+ * and a kernel that ignores that flag hands back another address, which only
+ * passes if it is usable too. */
 static void *portAllocHighRaw(void *hint, u32 size)
 {
     void *p;
 #ifdef _WIN32
     p = VirtualAlloc(hint, size, 0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
 #else
-    /* A plain hint is advisory: on 64-bit Android the kernel returns an
-     * address near mmap_base (0x7f......), the arena silently leaves the
-     * 32-bit-addressable range, and the first romCopy truncates it. Force the
-     * hinted address where the kernel supports it. */
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    p = mmap(hint, size, PROT_READ | PROT_WRITE,
-             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-#else
-    p = mmap(hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-#endif
+    p = mmap(hint, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED)
     {
         p = NULL;
     }
-    else if (!portAllocAddrOk(p))
+#endif
+    if (p != NULL && !portAllocHighOk(p, size))
     {
-        munmap(p, size);
+        portAllocHighDrop(p, size);
         p = NULL;
     }
-#endif
-    if (p != NULL && !portAllocAddrOk(p))
-    {
-        p = NULL; /* the hint was not honoured - unusable here (leak it; never-freed by design) */
-    }
     return p; /* VirtualAlloc/anonymous mmap memory arrives zeroed */
+}
+
+/* Walk hinted bases upward from `base` in `step`s, stopping where hint + size
+ * would leave the window. */
+static void *portAllocHighHints(uintptr_t base, uintptr_t step, u32 size)
+{
+    int attempt;
+
+    for (attempt = 0; attempt < 8; attempt++)
+    {
+        uintptr_t hint = base + step * (uintptr_t) attempt;
+        void *p;
+
+        if (hint >= PORT_DL_WINDOW_HI || PORT_DL_WINDOW_HI - hint < size)
+        {
+            break;
+        }
+        p = portAllocHighRaw((void *) hint, size);
+        if (p != NULL)
+        {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+#if !defined(_WIN32)
+/* one anonymous read/write mapping the window test accepts, else NULL (both
+ * fallbacks below: it must be outside their #if) */
+static void *portAllocHighMmap(u32 size, int extraflags)
+{
+    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | extraflags, -1, 0);
+
+    if (p == MAP_FAILED)
+    {
+        return NULL;
+    }
+    if (!portAllocHighOk(p, size))
+    {
+        munmap(p, size);
+        return NULL;
+    }
+    return p;
+}
+#endif
+
+#if !defined(_WIN32) && PORT_PIN64
+/* Linux/Android 64-bit /proc/self/maps free-range scanner inside
+ * [PORT_DL_WINDOW_LO, PORT_DL_WINDOW_HI). Works on arm64 (where MAP_32BIT does
+ * not exist) and x86_64 alike, even when ART/system mappings occupy the fixed
+ * hint addresses. Takes the highest 64 KB-aligned free range that fits. */
+static void *portAllocHighProcMapsScan(u32 size)
+{
+    uintptr_t limit = PORT_DL_WINDOW_HI;
+    int attempt;
+
+    for (attempt = 0; attempt < 8; attempt++)
+    {
+        FILE *f = fopen("/proc/self/maps", "r");
+        char line[512];
+        uintptr_t cursor = PORT_DL_WINDOW_LO;
+        uintptr_t best = 0;
+
+        if (f == NULL)
+        {
+            return NULL;
+        }
+        while (fgets(line, sizeof(line), f) != NULL)
+        {
+            unsigned long long rstart = 0, rend = 0;
+
+            if (sscanf(line, "%llx-%llx", &rstart, &rend) != 2)
+            {
+                continue;
+            }
+            if (rend <= cursor)
+            {
+                continue;
+            }
+            if (rstart >= limit)
+            {
+                break;
+            }
+            if (rstart > cursor)
+            {
+                uintptr_t lo = (cursor + 0xFFFFu) & ~(uintptr_t) 0xFFFFu;
+                uintptr_t top = (uintptr_t) rstart < limit ? (uintptr_t) rstart : limit;
+
+                if (top > lo && top - lo >= size)
+                {
+                    best = (top - size) & ~(uintptr_t) 0xFFFFu;
+                }
+            }
+            if ((uintptr_t) rend > cursor)
+            {
+                cursor = (uintptr_t) rend;
+            }
+        }
+        fclose(f);
+        if (cursor < limit)
+        {
+            uintptr_t lo = (cursor + 0xFFFFu) & ~(uintptr_t) 0xFFFFu;
+
+            if (limit > lo && limit - lo >= size)
+            {
+                best = (limit - size) & ~(uintptr_t) 0xFFFFu;
+            }
+        }
+        if (best == 0)
+        {
+            return NULL;
+        }
+        {
+            void *p = portAllocHighRaw((void *) best, size);
+
+            if (p != NULL)
+            {
+                return p;
+            }
+        }
+        limit = best;
+    }
+    return NULL;
+}
+#endif
+
+#if !defined(_WIN32) && PORT_PIN64 && defined(MAP_32BIT)
+/* Linux x86-64 fallback when every hint is taken: MAP_32BIT keeps the mapping
+ * in the low 2 GB, which is the window's upper bound; the lower bound is
+ * checked as usual. */
+static void *portAllocHighLow2G(u32 size)
+{
+    return portAllocHighMmap(size, MAP_32BIT);
+}
+#elif !defined(_WIN32) && !PORT_PIN64
+/* 32-bit Linux fallback when every hint is taken (MAP_FIXED_NOREPLACE makes a
+ * taken hint fail instead of landing elsewhere): any address >= 0x10000000 is
+ * fine there, which is what the pre-pinning build accepted. */
+static void *portAllocHighAnywhere32(u32 size)
+{
+    return portAllocHighMmap(size, 0);
+}
+#endif
+
+/* 64-bit: there is no "settle for wherever the OS puts it" - a pointer outside
+ * the window would be truncated the first time it is written into a display
+ * list, so say so and stop. 32-bit returns to the caller's old fallback. */
+static void portAllocHighFail(const char *what, u32 size)
+{
+    if (PORT_PIN64)
+    {
+        portConLogf("ge: %s: no %u KB inside the DL window [0x%08X,0x%08X) - cannot run on this address space\n",
+                what, size >> 10, (unsigned) PORT_DL_WINDOW_LO, (unsigned) PORT_DL_WINDOW_HI);
+#ifdef _WIN32
+        portConLogf("ge: %s: last Windows error %lu\n", what, (unsigned long) GetLastError());
+#else
+        portConLogf("ge: %s: errno %d\n", what, errno);
+#endif
+        exit(1);
+    }
 }
 
 #ifdef _WIN32
@@ -156,12 +462,7 @@ static void *portAllocHighScan(u32 size)
 static int portAllocHighSkipHints(void)
 {
     static int skip = -1;
-    if (skip < 0)
-    {
-        const char *e = getenv("GE_HIGHSCAN");
-        skip = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
-    }
-    return skip;
+    return portEnvTruthy("GE_HIGHSCAN", &skip);
 }
 
 /* Bump-allocate small requests from one reserved high arena instead of one
@@ -175,35 +476,63 @@ static int s_HighArenaTried;
 /* Reserve the arena. main() calls this at boot, before SDL/GL/input load DLLs
  * and fragment the 2 GB address space, so the reservation cannot lose.
  * Idempotent; the lazy path still calls it for any caller that runs earlier. */
+/* The hint ladder, then the platform's search of the window: the Windows
+ * region scan, MAP_32BIT on Linux x86-64, or any address >= 0x10000000 on
+ * 32-bit Linux. NULL only when the window really is full. */
+static void *portAllocHighInWindow(uintptr_t base, uintptr_t step, u32 size)
+{
+    void *p = NULL;
+
+    if (!portAllocHighSkipHints())
+    {
+        p = portAllocHighHints(base, step, size);
+    }
+#ifdef _WIN32
+    if (p == NULL)
+    {
+        p = portAllocHighScan(size);
+    }
+#elif PORT_PIN64
+    if (p == NULL)
+    {
+        p = portAllocHighProcMapsScan(size);
+    }
+#ifdef MAP_32BIT
+    if (p == NULL)
+    {
+        p = portAllocHighLow2G(size);
+    }
+#endif
+#elif !PORT_PIN64
+    if (p == NULL)
+    {
+        p = portAllocHighAnywhere32(size);
+    }
+#endif
+    return p;
+}
+
 void portAllocHighReserve(void)
 {
-    int attempt;
-
     if (s_HighArenaTried)
     {
         return;
     }
     s_HighArenaTried = 1;
 
-    for (attempt = 0; attempt < 8 && s_HighArena == NULL && !portAllocHighSkipHints(); attempt++)
-    {
-        s_HighArena = portAllocHighRaw((void *) (0x30000000u + 0x10000000u * (u32) attempt), PORT_HIGH_ARENA_SIZE);
-    }
-#ifdef _WIN32
-    if (s_HighArena == NULL)
-    {
-        s_HighArena = (u8 *) portAllocHighScan(PORT_HIGH_ARENA_SIZE);
-    }
-#endif
+    s_HighArena = (u8 *) portAllocHighInWindow(0x30000000u, 0x10000000u, PORT_HIGH_ARENA_SIZE);
     if (s_HighArena != NULL)
     {
         /* always-on: a user log then shows WHERE the arena sits,
          * and whether the hints or the scan placed it */
-        portConLogf("ge: portAllocHigh: %u MB arena at %p\n",
-                (u32) (PORT_HIGH_ARENA_SIZE >> 20), (void *) s_HighArena);
+        portConLogf("ge: portAllocHigh: %u MB arena at %p..%p (base 0x%08llX size 0x%X)\n",
+                (u32) (PORT_HIGH_ARENA_SIZE >> 20), (void *) s_HighArena,
+                (void *) (s_HighArena + PORT_HIGH_ARENA_SIZE),
+                (unsigned long long) (uintptr_t) s_HighArena, (unsigned) PORT_HIGH_ARENA_SIZE);
     }
     else
     {
+        portAllocHighFail("portAllocHigh arena", PORT_HIGH_ARENA_SIZE);
         portConLogf("ge: portAllocHigh: no %u MB arena anywhere above 0x10000000 - props will draw with unconverted textures\n",
                 (u32) (PORT_HIGH_ARENA_SIZE >> 20));
 #ifdef _WIN32
@@ -214,11 +543,65 @@ void portAllocHighReserve(void)
     }
 }
 
+/* SOFT RESET (softreset.c, docs/port/soft-reset.md). The arena is a bump
+ * allocator nobody frees, and the game's own owners of its blocks (model
+ * arena, converted display lists, stan packs) are game globals the reset puts
+ * back to NULL - so each reset would take another few MB. The mark is where
+ * the arena stood just before the game first started; a reset gives back
+ * everything above it, zeroed like fresh pages. A PORT owner of a block above
+ * the mark must forget it (port_textures.c portTexSoftReset). */
+static u32 s_HighArenaMark = 0xFFFFFFFFu;
+
+void portAllocHighSetMark(void)
+{
+    s_HighArenaMark = s_HighArenaUsed;
+}
+
+/** Give back everything above the mark; returns its first byte (blocks at or
+ * past it are gone), or NULL when there was no mark. */
+void *portAllocHighReleaseToMark(void)
+{
+    if (s_HighArena == NULL || s_HighArenaMark == 0xFFFFFFFFu || s_HighArenaUsed < s_HighArenaMark)
+    {
+        return NULL;
+    }
+    portConLogf("ge: portAllocHigh: soft reset - %u KB above the boot mark given back\n",
+                (s_HighArenaUsed - s_HighArenaMark) >> 10);
+    memset(s_HighArena + s_HighArenaMark, 0, s_HighArenaUsed - s_HighArenaMark);
+    s_HighArenaUsed = s_HighArenaMark;
+    return s_HighArena + s_HighArenaMark;
+}
+
+/** 1 = p lies in the shared arena past its current end - memory a soft reset
+ * gave back, which the next portAllocHigh hands to someone else. Blocks from
+ * the oversize / dedicated windows are never given back (0). */
+s32 portAllocHighIsReleased(const void *p)
+{
+    return s_HighArena != NULL && (const u8 *) p >= s_HighArena + s_HighArenaUsed
+        && (const u8 *) p < s_HighArena + PORT_HIGH_ARENA_SIZE;
+}
+
+/** 1 = p lies in the shared high arena: port-built data (host-layout model /
+ * setup / stan trees, converted display lists, texture blobs), never an N64
+ * byte image */
+s32 portAllocHighContains(const void *p)
+{
+    return s_HighArena != NULL && (const u8 *) p >= s_HighArena && (const u8 *) p < s_HighArena + PORT_HIGH_ARENA_SIZE;
+}
+
+/** bytes of the shared arena handed out so far (romfile_widen.c's per-load line) */
+u32 portAllocHighUsed(void)
+{
+    return s_HighArenaUsed;
+}
+
 void *portAllocHigh(u32 size)
 {
+    extern volatile unsigned int g_PortLoadProgress;   /* crash_handlers.c: a load is getting somewhere */
     u8 *arena;
-    int attempt;
+    void *p;
 
+    g_PortLoadProgress++;
     size = (size + 15u) & ~15u;
 
     if (size <= PORT_HIGH_ARENA_SIZE)
@@ -246,24 +629,14 @@ void *portAllocHigh(u32 size)
         }
     }
 
-    for (attempt = 0; attempt < 8 && !portAllocHighSkipHints(); attempt++)
+    p = portAllocHighInWindow(0x50000000u, 0x08000000u, size);
+    if (p != NULL)
     {
-        void *p = portAllocHighRaw((void *) (0x50000000u + 0x08000000u * (u32) attempt), size);
-        if (p != NULL)
-        {
-            return p;
-        }
+        portConLogf("ge: portAllocHigh: %u KB block at %p..%p\n", size >> 10, p, (void *) ((u8 *) p + size));
+        return p;
     }
-#ifdef _WIN32
-    {
-        void *p = portAllocHighScan(size);
-        if (p != NULL)
-        {
-            return p;
-        }
-    }
-#endif
 
+    portAllocHighFail("portAllocHigh", size);
     portConLogf("ge: portAllocHigh(%u) found no high address\n", size);
 #ifdef _WIN32
     portConLogf("ge: portAllocHigh: last Windows error %lu\n", (unsigned long) GetLastError());
@@ -274,25 +647,36 @@ void *portAllocHigh(u32 size)
 /* One dedicated high mapping, never the shared arena (the 12 MB ROM image would
  * eat a fifth of it), using the same hint ladder and scan as an oversize
  * request. It must stay >= 0x10000000 so the ROM buffer fails fast3d's
- * segment-reference test like every other asset; NULL means the caller keeps
- * its heap copy. */
+ * segment-reference test like every other asset; NULL (32-bit only) means the
+ * caller keeps its heap copy. */
 void *portAllocHighDedicated(u32 size)
 {
-    int attempt;
+    void *p;
 
     size = (size + 0xFFFFu) & ~0xFFFFu;
-    for (attempt = 0; attempt < 8 && !portAllocHighSkipHints(); attempt++)
+    p = portAllocHighInWindow(0x50000000u, 0x08000000u, size);
+    if (p != NULL)
     {
-        void *p = portAllocHighRaw((void *) (0x50000000u + 0x08000000u * (u32) attempt), size);
-        if (p != NULL)
-        {
-            return p;
-        }
+        portConLogf("ge: portAllocHigh: dedicated %u KB at %p..%p\n", size >> 10, p, (void *) ((u8 *) p + size));
+        return p;
+    }
+    portAllocHighFail("portAllocHighDedicated", size);
+    return NULL;
+}
+
+/** A soft reset into another cart (romdata.c romdataTryLoad): give the old
+ * cart's dedicated mapping back. 32-bit cannot hold one per switch. */
+void portFreeHighDedicated(void *p, u32 size)
+{
+    if (p == NULL)
+    {
+        return;
     }
 #ifdef _WIN32
-    return portAllocHighScan(size);
+    (void) size;
+    VirtualFree(p, 0, 0x8000 /* MEM_RELEASE */);
 #else
-    return NULL;
+    munmap(p, (size + 0xFFFFu) & ~0xFFFFu);
 #endif
 }
 
@@ -304,10 +688,11 @@ u32 g_PortFramesPumped;
  * from "the loop is waiting and something else sets the rate". */
 unsigned long long g_PortPumpSleepUs;
 
-/* Microseconds inside portAudioPump - the N64 audio synthesiser running
- * scalar on the CPU (alAudioFrame + portAcmdRun), up to 8 audio frames per
- * pump. Fixed work per second of AUDIO, so it does not shrink when the
- * frame rate rises - which is exactly why it is worth measuring here. */
+/* Microseconds inside alAudioFrame + portAcmdRun on the ge-audio thread
+ * (audio_pc.c adds to it per frame). Fixed work per second of AUDIO, so it
+ * does not shrink when the frame rate rises - which is why it is worth
+ * showing. A 64-bit add from another thread: the title bar may read a torn
+ * value once in a while, which is fine for a stat. */
 unsigned long long g_PortAudioUs;
 
 /* joyPoll (controller read) and the whole of portPumpEvents. The pump is
@@ -375,6 +760,27 @@ static int portRetraceDutyDue(void)
     return 0;
 }
 
+/* monotonic nanoseconds: the one clock the cost counters share */
+unsigned long long portNowNs(void)
+{
+#ifdef _WIN32
+    static LARGE_INTEGER f;
+    LARGE_INTEGER c;
+
+    if (f.QuadPart == 0)
+    {
+        QueryPerformanceFrequency(&f);
+    }
+    QueryPerformanceCounter(&c);
+    return (unsigned long long) ((double) c.QuadPart * 1e9 / (double) f.QuadPart);
+#else
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned long long) ts.tv_sec * 1000000000ull + (unsigned long long) ts.tv_nsec;
+#endif
+}
+
 unsigned long long portProfNow(void)
 {
 #ifdef _WIN32
@@ -409,33 +815,21 @@ void *portGetMempArena(u32 *outsize)
         /* Pin the arena ABOVE the N64 segment-word range (< 0x10000000):
          * arena-backed pointers get embedded into display lists, and
          * fast3d's seg_addr resolves untagged low-range words as segment
-         * references (see gfx_pc.cpp). 0x20000000 keeps them disjoint. */
+         * references (see gfx_pc.cpp). 0x20000000 keeps them disjoint.
+         * One hint, then the window search; 64-bit stops there (a memp
+         * pointer outside the window cannot be stored in a u32). */
+        arena = portAllocHighInWindow(0x20000000u, 0x10000000u, PORT_MEMP_ARENA_SIZE);
+        if (arena == NULL)
+        {
+            portAllocHighFail("memp arena", PORT_MEMP_ARENA_SIZE);
 #ifdef _WIN32
-        arena = VirtualAlloc((void *) 0x20000000u, PORT_MEMP_ARENA_SIZE,
-                             0x3000 /* MEM_COMMIT|MEM_RESERVE */, 0x04 /* PAGE_READWRITE */);
-        if (arena == NULL)
-        {
-            /* the hint is taken on this machine: scan for a high range
-             * before settling for wherever Windows puts it (a low arena
+            /* 32-bit: settle for wherever Windows puts it (a low arena
              * trips the segment-word WARNING below) */
-            arena = portAllocHighScan(PORT_MEMP_ARENA_SIZE);
-        }
-        if (arena == NULL)
-        {
             arena = VirtualAlloc(NULL, PORT_MEMP_ARENA_SIZE, 0x3000, 0x04);
-        }
 #else
-        /* Give memp its OWN mapping: portAllocHigh() would hand it the whole
-         * 64 MB shared arena, and every later small allocation (model DL
-         * conversions, texture scratch) would fail with "found no high
-         * address" - the model's display list then stayed in wire format
-         * and crashed the renderer. */
-        arena = portAllocHighDedicated(PORT_MEMP_ARENA_SIZE);
-        if (arena == NULL)
-        {
             arena = portAllocHigh(PORT_MEMP_ARENA_SIZE);
-        }
 #endif
+        }
         if (arena == NULL)
         {
             portConLogf("ge: memp arena allocation failed\n");
@@ -448,7 +842,9 @@ void *portGetMempArena(u32 *outsize)
         }
         /* always-on, paired with the portAllocHigh line: a user log then
          * shows both fixed-hint reservations and whether either moved */
-        portConLogf("ge: memp arena: %u MB at %p\n", (u32) (PORT_MEMP_ARENA_SIZE >> 20), arena);
+        portConLogf("ge: memp arena: %u MB at %p..%p (base 0x%08llX size 0x%X)\n",
+                (u32) (PORT_MEMP_ARENA_SIZE >> 20), arena, (void *) ((u8 *) arena + PORT_MEMP_ARENA_SIZE),
+                (unsigned long long) (uintptr_t) arena, (unsigned) PORT_MEMP_ARENA_SIZE);
     }
     *outsize = PORT_MEMP_ARENA_SIZE;
     return arena;
@@ -486,6 +882,15 @@ static struct { OSMesgQueue *q; OSMesg m; } s_DonePending[8];
 static u32 s_DoneHead, s_DoneTail;
 #endif
 
+/* SOFT RESET: a DONE still owed to the old game would land in the restored
+ * queues of the new one (the render thread is stopped by then) */
+void portSchedSoftReset(void)
+{
+#ifdef GE_VIDEO
+    s_DoneHead = s_DoneTail = 0;
+#endif
+}
+
 void schedSubmitTask(OSScTask *t)
 {
     g_PortGfxTasksSubmitted++;
@@ -496,13 +901,14 @@ void schedSubmitTask(OSScTask *t)
      * task with start/end frame and presents it immediately, in
      * render-thread mode it is queued and the DONE follows completion. */
     {
-        extern s32 portRenderAsyncActive(void);
-        extern void portRenderThreadFollowTick(void);
-        extern void videoSubmitAsync(Gfx *cmds);
-        extern void videoStartFrame(void);
-        extern void videoSubmitCommands(Gfx *cmds);
-        extern void videoEndFrame(void);
+        static int novideo = -1;
 
+        portEnvSet("GE_NOVIDEO", &novideo);
+        if (novideo)
+        {   /* a Fair Host server (net/netfair.c): its frames are never drawn */
+            schedPostDone(t->msgQ, t->msg);
+            return;
+        }
         portRenderThreadFollowTick(); /* between frames: a live tick change starts/stops the render thread (video.c) */
         if (portRenderAsyncActive())
         {
@@ -538,10 +944,8 @@ void schedSubmitTask(OSScTask *t)
 static s32 portVsyncLock(long long tickhz, long long *pacehz)
 {
 #ifdef GE_VIDEO
-    extern s32 portRenderAsyncActive(void);
     extern int gfx_vsync_pacing(void);
     extern int gfx_display_refresh_hz(void);
-    extern s32 portRenderCanWaitCompletion(void);
     static s32 s_Env = -1;
     static s32 s_Last = -1;
     s32 hz = 0;
@@ -598,7 +1002,6 @@ static s32 portVsyncLockFull(void)
 static s32 portVsyncLockWait(u32 ms)
 {
 #ifdef GE_VIDEO
-    extern s32 portRenderWaitCompletion(u32 ms);
     return portRenderWaitCompletion(ms);
 #else
     (void) ms;
@@ -663,52 +1066,81 @@ static void paceSleepSetup(void)
     fflush(stdout);
 }
 
-static void paceSleepMs(DWORD ms)
+/* sleep `qpc` performance-counter ticks less the spin margin; 0 if too short to sleep.
+ * The timer takes 100 ns units, so the wait is no longer rounded down to whole ms. */
+static int paceSleepQpc(LONGLONG qpc, LONGLONG freq)
 {
+    LONGLONG hns;
+
     if (!s_PaceTimerTried)
     {
         paceSleepSetup();
     }
-    if (s_PaceTimer != NULL && ms > 0)
+    /* stop early by what the wake-up can overshoot: ~0.5 ms on the timer, 1-2 ms on Sleep */
+    hns = qpc * 10000000 / freq - (s_PaceTimer != NULL ? 7000 : 20000);
+    if (hns <= 0)
+    {
+        return 0;
+    }
+    if (s_PaceTimer != NULL)
     {
         LARGE_INTEGER due;
 
-        due.QuadPart = -(LONGLONG) ms * 10000;   /* relative, 100 ns units */
+        due.QuadPart = -hns;   /* relative, 100 ns units */
         if (SetWaitableTimer(s_PaceTimer, &due, 0, NULL, NULL, FALSE))
         {
             WaitForSingleObject(s_PaceTimer, INFINITE);
-            return;
+            return 1;
         }
     }
-    Sleep(ms);
+    Sleep((DWORD) (hns / 10000));
+    return 1;
 }
 #endif
 
-void portPumpEvents(void)
+/**
+ * frametiming.c waitForNextFrame (60 Hz path): its spin waits for the rest of
+ * a field on osGetCount, up to ~16 ms of a core per tick. Sleep through all but
+ * the last stretch of `counts` (osGetCount units, OS_CPU_COUNTER Hz); the
+ * caller keeps spinning to the exact deadline, so its exit condition, and the
+ * tick it admits, are unchanged. Too short to sleep safely: returns at once.
+ */
+void portTickSleepCounts(u32 counts)
 {
-    OSScClient *c;
+    const unsigned long long us = (unsigned long long) counts * 1000000ull / (unsigned long long) OS_CPU_COUNTER;
+
+#ifdef _WIN32
+    static LARGE_INTEGER freq;   /* fixed at boot: asked once */
+
+    if (freq.QuadPart == 0)
+    {
+        QueryPerformanceFrequency(&freq);
+    }
+    /* paceSleepQpc subtracts its own wake-up margin (0.7 ms timer, 2 ms Sleep) */
+    (void) paceSleepQpc((LONGLONG) (us * (unsigned long long) freq.QuadPart / 1000000ull), freq.QuadPart);
+#else
+    if (us > 200ull)
+    {   /* wake 0.1 ms early: nanosleep's overshoot (50 us timer slack plus
+         * the wake-up) normally stays inside that, and a late wake only
+         * moves the tick a little; the carry keeps its time */
+        struct timespec d;
+        const unsigned long long ns = (us - 100ull) * 1000ull;
+
+        d.tv_sec = (time_t) (ns / 1000000000ull);
+        d.tv_nsec = (long) (ns % 1000000000ull);
+        nanosleep(&d, NULL);
+    }
+#endif
+}
+
+/* ---- portPumpEvents' harness and diagnostic one-shots --------------------
+ * Each runs at the place in the pump it always did; none does anything unless
+ * its environment variable is set. */
+
+static void portPumpFrameLimit(void)
+{
     static u32 framelimit;
     static s32 framelimit_read;
-    static s32 s_PumpDepth;
-    static unsigned long long s_PumpEntryUs;
-
-    static unsigned long long s_PumpExitUs, s_PumpExitSleepUs;
-
-    if (s_PumpDepth++ == 0)
-    {
-        s_PumpEntryUs = portProfNow();
-        if (s_PumpExitUs != 0)
-        {   /* hitchlog.c: the game code since the last pump, less any
-             * schedule sleep a nested pump took inside it */
-            extern void portHitchSimSpan(unsigned long long us);
-            const unsigned long long span = s_PumpEntryUs - s_PumpExitUs;
-            const unsigned long long slept = g_PortPumpSleepUs - s_PumpExitSleepUs;
-
-            portHitchSimSpan(span > slept ? span - slept : 0);
-        }
-    }
-
-    g_PortFramesPumped++;
 
     /* Bring-up harness: GE_FRAMES=n runs n frames then prints stats and
      * exits cleanly, so the prove-out is scriptable. Unset = run forever. */
@@ -720,15 +1152,180 @@ void portPumpEvents(void)
     }
     if (framelimit != 0 && g_PortFramesPumped >= framelimit)
     {
-        printf("ge: frame limit reached: frames=%u gfxtasks=%u\n",
+        portConLogf("ge: frame limit reached: frames=%u gfxtasks=%u\n",
                g_PortFramesPumped, g_PortGfxTasksSubmitted);
+        fflush(NULL);
+        {
+
+            portRenderThreadStopForExit();   /* join it before any atexit teardown */
+        }
+#ifdef __ANDROID__
+        _exit(0);
+#else
         exit(0);
+#endif
     }
+}
+
+static void portPumpDebugHooks(void)
+{
+    { /* GE_GUN_AUDIT[=frame#]: one-shot gun-model texture audit (gun.c
+       * portGunTexAudit) once menus are up - values < 10 mean "use the
+       * default frame". Diagnostic for the white-texture weapons. */
+        static s32 auditFrame = -2;
+
+        if (auditFrame == -2)
+        {
+            const char *e = getenv("GE_GUN_AUDIT");
+            auditFrame = -1;
+            if (e != NULL)
+            {
+                auditFrame = (s32) strtoul(e, NULL, 0);
+                if (auditFrame < 10)
+                {
+                    auditFrame = 300;
+                }
+            }
+        }
+        if (auditFrame > 0 && g_PortFramesPumped == (u32) auditFrame)
+        {
+            extern void portGunTexAudit(void);
+            portGunTexAudit();
+        }
+    }
+
+    { /* GE_GUNSCAN[=frame#]: load EVERY gun record's first-person model
+       * through the hands path, naming each BEFORE it loads, so a mod model
+       * that faults the promote names itself as the log's last line. */
+        static s32 scanFrame = -2;
+
+        if (scanFrame == -2)
+        {
+            const char *e = getenv("GE_GUNSCAN");
+            scanFrame = -1;
+            if (e != NULL)
+            {
+                scanFrame = (s32) strtoul(e, NULL, 0);
+                if (scanFrame < 10)
+                {
+                    scanFrame = 300;
+                }
+            }
+        }
+        if (scanFrame > 0 && g_PortFramesPumped == (u32) scanFrame)
+        {
+            extern void portGunModelScan(void);
+            extern void portFindIntroTable(void);
+            if (getenv("GE_FINDTABLE") != NULL) { portFindIntroTable(); }
+            portGunModelScan();
+        }
+    }
+
+    { /* GE_CRASHTEST=<frame>: write through a NULL pointer at that frame, to
+       * check the crash report end to end (docs/port/crash-reports.md) */
+        static s32 crashFrame = -2;
+
+        if (crashFrame == -2)
+        {
+            const char *e = getenv("GE_CRASHTEST");
+            crashFrame = (e != NULL) ? (s32) strtoul(e, NULL, 0) : -1;
+        }
+        if (crashFrame > 0 && g_PortFramesPumped == (u32) crashFrame)
+        {
+            *(volatile s32 *) (uintptr_t) 0x28 = 1;
+        }
+    }
+
+    { /* GE_ROOM_AUDIT=1: per-frame room-block integrity sweep (bg.c) -
+       * diagnostic for portal-traversal room corruption. The function
+       * checks the env flag itself and is a no-op when unset. */
+        extern void portRoomAuditTick(void);
+        portRoomAuditTick();
+    }
+}
+
+/* depth-0 duty: after the retrace duties */
+static void portPumpStallTest(void)
+{
+    /* GE_STALLTEST=<seconds> (2 or more): park the main thread for good this
+     * far into the run, to show the audio thread playing on through it (the
+     * boot-time park for the watchdog is main.c's, any other value). */
+    {
+        static long stallAt = -1;
+        static unsigned long long stallT0;
+
+        if (stallAt < 0)
+        {
+            const char *e = getenv("GE_STALLTEST");
+
+            stallAt = (e != NULL && atol(e) >= 2) ? atol(e) : 0;
+            stallT0 = portProfNow();
+        }
+        if (stallAt != 0 && portProfNow() - stallT0 >= (unsigned long long) stallAt * 1000000ull)
+        {
+            portConLogf("ge: GE_STALLTEST: parking the main thread %ld s in - the music should play on\n", stallAt);
+            for (;;)
+            {
+                g_PortFramesPumped++; /* keeps main.c's stall watchdog from ending the demonstration */
+#ifdef _WIN32
+                Sleep(1000);
+#else
+                struct timespec ts = { 1, 0 };
+                nanosleep(&ts, NULL);
+#endif
+            }
+        }
+    }
+}
+
+void portPumpEvents(void)
+{
+    OSScClient *c;
+    static s32 s_PumpDepth;
+    static unsigned long long s_PumpEntryUs;
+
+    static unsigned long long s_PumpExitUs, s_PumpExitSleepUs;
+
+    if (s_PumpDepth++ == 0)
+    {
+        s_PumpEntryUs = portProfNow();
+        if (s_PumpExitUs != 0)
+        {   /* hitchlog.c: the game code since the last pump, less any
+             * schedule sleep a nested pump took inside it */
+            const unsigned long long span = s_PumpEntryUs - s_PumpExitUs;
+            const unsigned long long slept = g_PortPumpSleepUs - s_PumpExitSleepUs;
+
+            portHitchSimSpan(span > slept ? span - slept : 0);
+        }
+    }
+
+    g_PortFramesPumped++;
+
+    portPumpFrameLimit();
+#ifndef GE_VIDEO
+    {   /* headless: SIGTERM / SIGINT asked to stop (main.c portQuitSignalHandler) */
+        extern int portQuitRequested(void);
+        const int sig = portQuitRequested();
+
+        if (sig != 0)
+        {
+            fprintf(stderr, "ge: signal %d - shutting down\n", sig);
+            fprintf(stderr, "ge: clean exit\n");
+            fflush(stdout);
+            fflush(stderr);
+            exit(0);
+        }
+    }
+#endif
 
     /* Pace the fake retrace to absolute wall-clock targets, resyncing if more
      * than two frames behind; a relative sleep drifts and makes motion judder.
-     * GE_NOSLEEP=1 turns pacing off for headless soaks. */
-    if (getenv("GE_NOSLEEP") == NULL)
+     * GE_NOSLEEP=1 turns pacing off for headless soaks (read once: getenv
+     * on every pump was ~0.6% of the game thread). */
+    static s32 s_NoSleep = -1;
+
+    portEnvSet("GE_NOSLEEP", &s_NoSleep);
+    if (!s_NoSleep)
     {
         /* The pump is the tick source, so GE_TICKHZ sets the interval of the
          * same absolute schedule; tickhz=0 (uncapped) skips pacing. */
@@ -790,14 +1387,9 @@ void portPumpEvents(void)
 
                     if (gate_left > 0)
                     {
-                        LONGLONG ms = gate_left * 1000 / s_PaceFreq.QuadPart;
+                        const LONGLONG left = s_PaceTarget - now.QuadPart;
 
-                        ms = (ms < remain_ms) ? ms : remain_ms;
-                        if (ms > 2)
-                        {
-                            paceSleepMs((DWORD) (ms - 1));
-                        }
-                        else
+                        if (!paceSleepQpc((gate_left < left) ? gate_left : left, s_PaceFreq.QuadPart))
                         {
                             Sleep(0);
                         }
@@ -815,12 +1407,8 @@ void portPumpEvents(void)
                         Sleep(0);
                     }
                 }
-                else if (remain_ms > 2)
-                {
-                    paceSleepMs((DWORD)(remain_ms - 1)); /* high-resolution timer (paceSleepSetup), else Sleep */
-                }
-                else
-                {
+                else if (!paceSleepQpc(s_PaceTarget - now.QuadPart, s_PaceFreq.QuadPart))
+                {   /* high-resolution timer (paceSleepSetup), else Sleep */
                     Sleep(0); /* final stretch: yield-spin to the exact target */
                 }
                 QueryPerformanceCounter(&now);
@@ -942,7 +1530,11 @@ pace_done:
         ;   /* tickhz=0 (uncapped) jumps here: no pacing at all */
     }
 
-    /* Visible progress heartbeat: once a second on the console. */
+    /* Visible progress heartbeat, every 60 pumps (once a second at 60 Hz, more
+     * often at a higher tick). Keep the cadence and the flush: a harness log
+     * has stdout and stderr in one file, and where a stderr line lands among
+     * the buffered stdout lines is decided by these flushes - gate this on a
+     * clock and the same run's log interleaves differently each time. */
     if ((g_PortFramesPumped % 60u) == 0u)
     {
         printf("ge: frame %u | gfx tasks submitted %u\n",
@@ -950,37 +1542,7 @@ pace_done:
         fflush(stdout);
     }
 
-    { /* GE_GUN_AUDIT[=frame#]: one-shot gun-model texture audit (gun.c
-       * portGunTexAudit) once menus are up - values < 10 mean "use the
-       * default frame". Diagnostic for the white-texture weapons. */
-        static s32 auditFrame = -2;
-
-        if (auditFrame == -2)
-        {
-            const char *e = getenv("GE_GUN_AUDIT");
-            auditFrame = -1;
-            if (e != NULL)
-            {
-                auditFrame = (s32) strtoul(e, NULL, 0);
-                if (auditFrame < 10)
-                {
-                    auditFrame = 300;
-                }
-            }
-        }
-        if (auditFrame > 0 && g_PortFramesPumped == (u32) auditFrame)
-        {
-            extern void portGunTexAudit(void);
-            portGunTexAudit();
-        }
-    }
-
-    { /* GE_ROOM_AUDIT=1: per-frame room-block integrity sweep (bg.c) -
-       * diagnostic for portal-traversal room corruption. The function
-       * checks the env flag itself and is a no-op when unset. */
-        extern void portRoomAuditTick(void);
-        portRoomAuditTick();
-    }
+    portPumpDebugHooks();
 
     /* Per-frame duties run only in the outermost pump. A pump nested inside
      * an audio-side osRecvMesg would otherwise run musicFadeTick mid-way
@@ -1012,6 +1574,19 @@ pace_done:
         g_PortJoyUs += portProfNow() - ge_joy_t;
     }
 
+    /* The ge-audio thread phase-locks its frame grid to the game's field
+     * tick, so a sound posted in a tick is always in the frame rendered just
+     * after it (the pump's lockstep, murkantor/Project-Midas#51). */
+    {
+        static s32 lastField;
+
+        if (currentFrameCounter != lastField)
+        {
+            lastField = currentFrameCounter;
+            portAudioFieldTick();
+        }
+    }
+
     /* The retrace handler's other duty (sched.c:322): advance the music
      * fades. Their steps are authored per retrace, so this one is gated to
      * the retrace rate or fades would run too fast at higher tick rates. */
@@ -1022,27 +1597,7 @@ pace_done:
         musicFadeTick();
     }
 
-    { /* AUDIO PHASE 1b: the N64 audio thread never runs on PC; one pump
-       * per retrace drives the real synthesizer and feeds SDL (audio_pc.c
-       * no-ops until alInit has run and a player is registered). */
-        extern void portAudioPump(void);
-
-#ifdef _WIN32
-        LARGE_INTEGER a0, a1, af;
-        QueryPerformanceFrequency(&af);
-        QueryPerformanceCounter(&a0);
-        portAudioPump();
-        QueryPerformanceCounter(&a1);
-        g_PortAudioUs += (unsigned long long) ((a1.QuadPart - a0.QuadPart) * 1000000 / af.QuadPart);
-#else
-        struct timespec a0, a1;
-        clock_gettime(CLOCK_MONOTONIC, &a0);
-        portAudioPump();
-        clock_gettime(CLOCK_MONOTONIC, &a1);
-        g_PortAudioUs += (unsigned long long)
-            (((long long) (a1.tv_sec - a0.tv_sec) * 1000000000LL + (a1.tv_nsec - a0.tv_nsec)) / 1000);
-#endif
-    }
+    portPumpStallTest();
 
     }   /* end depth-0 duty block */
 
@@ -1052,7 +1607,6 @@ pace_done:
      * blocking osRecvMesg for exactly this DONE re-enters the pump - a
      * depth-0-only drain would deadlock the mission-start drain loop. */
     {
-        extern s32 portRenderDrainCompletions(void);
         s32 n = portRenderDrainCompletions();
 
         while (n-- > 0 && s_DoneHead != s_DoneTail)

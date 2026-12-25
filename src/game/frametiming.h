@@ -19,7 +19,6 @@ extern u32 copy_of_osgetcount_value_0;
 extern u32 copy_of_osgetcount_value_1;
 extern s32 frameDelay;
 
-#ifndef TARGET_N64
 /* GE_TICKHZ sub-field ticking (contract in frametiming.c): portTickDelta is the
  * fractional field delta for this tick (0.5 at 120Hz), portTickCadence the last
  * whole-field delta held across 0-delta sub-ticks, and portTickHz() the
@@ -27,6 +26,20 @@ extern s32 frameDelay;
  * recording). */
 extern f32 portTickDelta;
 extern s32 portTickCadence;
+/* A demo is replaying, or about to: the sim keeps the recorded cadence instead
+ * of the pinned console one. `recording` also counts a demo being recorded;
+ * only the landed-grenade brake in objTick asks that (the other sites do not,
+ * and it reads g_GlobalTimerDelta where they read portTickCadence). */
+extern s32 is_ramrom_flag, g_ramromPlayBackFlag, recording_ramrom_flag;
+static inline s32 portDemoCadenceActive(s32 recording)
+{
+    return is_ramrom_flag != 0 || g_ramromPlayBackFlag != 0 || (recording && recording_ramrom_flag != 0);
+}
+/* The cadence a live-pinned sim value uses: `live` in play, the recorded one in a demo. */
+static inline f32 portConsoleCadence(f32 live)
+{
+    return portDemoCadenceActive(0) ? (f32) portTickCadence : live;
+}
 /* Smoothed presentation stats, written by gfx_sdl2's title-stat pass
  * (500ms window) for the midas.ini show_fps in-game overlay. 0 headless. */
 extern s32 g_PortStatFps;
@@ -43,6 +56,7 @@ void portTickSetHz(s32 hz);     /* midas.ini [display] tickhz; GE_TICKHZ still w
 void portTickSetHwPace(s32 on); /* tickhz=hw: the console's frame pacing on the 60 Hz sim (frametiming.c) */
 s32 portTickHwPace(void);       /* 1 = hold frames for the modelled N64 fields (not during demos / recording) */
 s32 portHwPaceFields(void);     /* the fields the last frame would have cost the console, 1..6 */
+s32 portFastTickFixOn(void);    /* port collision fixes: tick under two fields, no demo, no Hardware pacing */
 /* Sub-field smoothing (see frametiming.c "Sub-field SMOOTHING"):
  * portAnimTicks() = fractional anim ticks this tick (== g_ClockTimer when the
  * delta is whole); portLagStep advances `x = x*d + in` by delta fields exactly;
@@ -50,6 +64,7 @@ s32 portHwPaceFields(void);     /* the fields the last frame would have cost the
 s32 portSmoothOn(void);
 f32 portAnimTicks(void);
 f32 portTickFieldPhase(void); /* sub-field phase [0,1) banked by the field carry */
+f32 portRenderFieldPhase(void); /* that phase for render-only particle smoothing, held while paused */
 void portLagStep(f32 *x, f32 d, f32 in, f32 delta);
 void portDecayStep(f32 *x, f32 d, f32 delta);
 /* tickhz=hw stage-load work (frametiming.c "texture decode and stage setup"):
@@ -75,7 +90,6 @@ void portHwTexInfo(s32 format, s32 width, s32 height, s32 method, s32 numcolours
 void portHwTexDecoded(s32 texnum, s32 zlib, s32 lod, s32 explicitlods);
 void portHwNoteTexture(s32 texnum, u32 romBytes);
 void portHwNotePropdef(s32 type);
-#endif
 
 void waitForNextFrame(void);
 

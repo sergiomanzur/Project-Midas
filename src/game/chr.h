@@ -213,6 +213,10 @@ extern s32 show_patrols_flag;
 extern s32 player1_guardID;
 extern ChrRecord *g_ChrSlots;
 extern s32 g_NumChrSlots;
+extern s32 g_PortChrForceSlot;
+#define PORT_CHR_SHADES_SLOTS 256
+extern s32 g_PortChrShadesNext;
+extern u8 g_PortChrShades[PORT_CHR_SHADES_SLOTS];
 extern ModelRenderData D_8002CC6C;
 extern coord3d D_8002CCAC;
 extern rgba_u8 gBloodColour;
@@ -245,6 +249,32 @@ extern u32 num_female_heads;
 extern s32 list_of_bodies[];
 extern s32 random_male_heads[];
 extern s32 random_female_heads[];
+
+/* Head pools derived from the character table when the cart's own index list
+ * does not point at heads - docs/port/mod-table-indexes.md. */
+void portHeadPoolBuild(void);
+s32 portHeadPoolIsActive(void);
+const s32 *portHeadPool(s32 isMale, u32 *count);
+void portHeadPoolMarkBad(s32 id);
+s32 portHeadPoolPickOther(s32 isMale, s32 avoid);
+s32 portHeadPoolContains(s32 id);
+s32 portHeadPoolIsBad(s32 id);
+
+/* One check for every character id the port resolves (compiled, read from
+ * the cart's code, served, from a setup) - docs/port/mod-table-indexes.md.
+ * kind: PORT_CHRID_BODY or PORT_CHRID_HEAD, | PORT_CHRID_NAMED when the cart
+ * itself chose the id (only what would fault is refused then). */
+#define PORT_CHRID_BODY  0
+#define PORT_CHRID_HEAD  1
+#define PORT_CHRID_NAMED 2
+s32 portChrRecordCount(void);
+s32 portChrIdValid(s32 id, s32 kind, s32 body);
+s32 portChrIdCheck(s32 id, s32 kind, s32 body, const char *list);
+s32 portChrCodeLi(u32 vaddr, u32 rt, s32 compiled, s32 *named);
+s32 portChrCodeCmp(u32 vaddr, s32 compiled);
+void portBodyPoolBuild(void);
+s32 portBodyPoolEntry(u32 i);
+
 extern u32 current_random_body;
 extern u32 current_random_male_head;
 extern u32 current_random_female_head;
@@ -271,7 +301,11 @@ void        chrSetMoving(ChrRecord *guard,s32 param_2);
 f32         getAnimationRate(void);
 void        setAnimationRate(f32);
 PropRecord *init_GUARDdata_with_set_values(PropRecord *, Model *, coord3d *, f32 arg2, StandTile * arg3, struct AIListRecord *arg4);
-PropRecord *chrAllocate(struct Model * arg0, coord3d * arg1, f32 arg2, StandTile * arg3, AIRecord *arg4);
+#ifndef TARGET_N64
+PropRecord *chrAllocate(struct Model * arg0, coord3d * arg1, f32 arg2, StandTile * arg3, void * arg4);
+#else
+PropRecord *chrAllocate(struct Model * arg0, coord3d * arg1, f32 arg2, StandTile * arg3, s32 arg4);
+#endif
 void        chrSetHiddenToRandom(ChrRecord *arg0);
 void        chrRemoved7F022E1C(f32 arg0);
 void        chrDecrementAnimationTablePointerCount(void);
@@ -298,7 +332,11 @@ void        propExecuteTickOperation(PropRecord *prop, TICKOP op);
 //tentative signature
 s32         sub_GAME_7F01FC10(Model *, coord3d *, coord3d *, f32 *);
 void        chrCreateBloodStain(Model *arg0, s32 arg1, ModelNode *arg2, struct coord3d *arg3);
+#ifndef TARGET_N64
+void        chrpropAddBulletHit(struct ShotData *shotdata, PropRecord *prop, f32 dist, s32 hitpart, ModelNode *node, struct HitThing *hitthing, s32 room, ModelNode *unk44, Model *model, bool countsAsPenetration, s32 blocksFurtherHits);
+#else
 void        chrpropAddBulletHit(struct ShotData *shotdata, PropRecord *prop, f32 dist, s32 hitpart, ModelNode *node, struct HitThing *hitthing, s32 room, s32 unk44, Model *model, bool countsAsPenetration, s32 blocksFurtherHits);
+#endif
 void        chrTestHit(PropRecord *prop, ShotData *shotdata);
 void        sub_GAME_7F03E134(PropRecord* p);
 
@@ -309,5 +347,18 @@ s32 chrCoopIsEscortCandidate(ChrRecord *chr);
 #ifdef BUGFIX_R1
 bool chrCanUseDKModeScaling(s32 bodynum, s32 headnum);
 #endif
+
+/* Co-Op targeting (chr.c, docs/port/coop.md) */
+void chrCoopStageReset(void);
+void chrCoopStimulus(ChrRecord *chr);
+s32 chrCoopTargetPlayer(ChrRecord *chr);
+s32 chrCoopPeekTarget(ChrRecord *chr);
+void chrCoopNoteAiRan(ChrRecord *chr);
+void chrCoopSlotFresh(ChrRecord *chr);
+void chrCoopNoteGadgetUse(ObjectRecord *obj);
+s32 chrCoopGadgetUser(ObjectRecord *obj);
+u32 chrCoopTalkAudience(ChrRecord *chr);
+extern s32 g_PortCoopRenderPlayer;
+s32 portChrMtxPlayer(ChrRecord *chr);   /* the player whose pass last built chr's matrices, -1 none */
 
 #endif

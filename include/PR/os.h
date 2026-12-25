@@ -159,7 +159,11 @@ typedef struct {
 typedef struct {
 	OSIoMesgHdr	hdr;		/* Message header */
 	void *		dramAddr;	/* RDRAM buffer address (DMA) */
+#ifndef TARGET_N64
+	uintptr_t	devAddr;	/* Device buffer address (DMA) */
+#else
 	u32		devAddr;	/* Device buffer address (DMA) */
+#endif
 	u32 		size;		/* DMA transfer size in bytes */
 	OSPiHandle	*piHandle;	/* PI device handle */
 } OSIoMesg;
@@ -174,8 +178,13 @@ typedef struct {
         OSMesgQueue  	*evtQueue;	/* Event queue */
         OSMesgQueue  	*acsQueue;	/* Access queue */
 					/* Raw DMA routine */
+#ifndef TARGET_N64
+        s32             (*dma)(s32, uintptr_t, void *, u32);
+        s32             (*edma)(OSPiHandle *, s32, uintptr_t, void *, u32);
+#else
         s32             (*dma)(s32, u32, void *, u32);
         s32             (*edma)(OSPiHandle *, s32, u32, void *, u32);
+#endif
 } OSDevMgr;
 
 
@@ -238,11 +247,9 @@ typedef struct OSTimer_s {
  * Structure for controllers
  */
 
-#ifndef TARGET_N64
 /* MinGW defines errno as the macro (*_errno()); GE's field name predates
  * that. The port never uses libc errno by name after this header. */
 #undef errno
-#endif
 
 typedef struct {
 	u16     type;                   /* Controller Type */
@@ -266,13 +273,11 @@ typedef struct {
 } OSContRamIo;
 
 #if !defined(TARGET_N64) && defined(__ANDROID__) && defined(__cplusplus)
-/* Restore bionic's errno macro for hosted C++ TUs (libc++'s threading layer
- * uses it; the undef above only exists so the struct fields can be DECLARED).
- * The only C++ TUs are fast3d, which never touch the .errno fields; C TUs keep
- * it undefined. Re-including <errno.h> would be a no-op under its guard, so
- * spell bionic's definition out. */
+/* Restore bionic's errno macro for hosted C++ TUs (libc++'s threading/locale
+ * headers use it; the undef above only exists so the struct fields can be
+ * declared). */
 #define errno (*__errno())
-#elif !defined(TARGET_N64) && defined(__GLIBC__) && defined(__cplusplus)
+#elif defined(__GLIBC__) && defined(__cplusplus)
 /* Restore the glibc errno macro for hosted C++ TUs (libstdc++'s
  * atomic_wait uses it; the undef above only exists so the struct fields
  * can be DECLARED). The only C++ TUs are fast3d, which never touch the
@@ -863,30 +868,22 @@ extern void		osSetTLBASID(s32);
 
 /* Address translation routines and macros */
 
-/* PORT: pointer-width on 64-bit hosts - the result is stored in display-list
- * words, segment registers and DMA descriptors, all of which hold host
- * pointers there. */
-extern uintptr_t	 osVirtualToPhysical(void *);
+extern u32		 osVirtualToPhysical(void *);
 extern void *		 osPhysicalToVirtual(u32);
 
-#ifdef TARGET_N64
-#define	OS_K0_TO_PHYSICAL(x)	(u32)(((char *)(x)-0x80000000))
-#define	OS_K1_TO_PHYSICAL(x)	(u32)(((char *)(x)-0xa0000000))
-
-#define	OS_PHYSICAL_TO_K0(x)	(void *)(((u32)(x)+0x80000000))
-#define	OS_PHYSICAL_TO_K1(x)	(void *)(((u32)(x)+0xa0000000))
-#else
 /* PC port: no KSEG mapping - host pointers pass through unchanged, matching
  * the identity osVirtualToPhysical shim. The N64 arithmetic wrapped host
- * pointers into wild addresses (first-frame viewport crash). Pointer-width:
- * these values end up in display-list words (title.c's gunbarrel gSPDisplayList
- * is exactly one) and a u32 cast truncates stack/static pointers on 64-bit. */
-#define	OS_K0_TO_PHYSICAL(x)	((uintptr_t)(x))
-#define	OS_K1_TO_PHYSICAL(x)	((uintptr_t)(x))
-
-#define	OS_PHYSICAL_TO_K0(x)	((void *)(uintptr_t)(x))
-#define	OS_PHYSICAL_TO_K1(x)	((void *)(uintptr_t)(x))
+ * pointers into wild addresses (first-frame viewport crash). */
+#if defined(__ANDROID__) && UINTPTR_MAX > 0xFFFFFFFFu && !defined(TARGET_N64)
+#define	OS_K0_TO_PHYSICAL(x)	osVirtualToPhysical((void *)(uintptr_t)(x))
+#define	OS_K1_TO_PHYSICAL(x)	osVirtualToPhysical((void *)(uintptr_t)(x))
+#else
+#define	OS_K0_TO_PHYSICAL(x)	((u32)(x))
+#define	OS_K1_TO_PHYSICAL(x)	((u32)(x))
 #endif
+
+#define	OS_PHYSICAL_TO_K0(x)	((void *)(x))
+#define	OS_PHYSICAL_TO_K1(x)	((void *)(x))
 
 /* I/O operations */
 
@@ -907,11 +904,19 @@ extern u32 		osPiGetStatus(void);
 extern s32		osPiGetDeviceType(void);
 extern s32		osPiRawWriteIo(u32, u32);
 extern s32		osPiRawReadIo(u32, u32 *);
+#ifndef TARGET_N64
 extern s32		osPiRawStartDma(s32, uintptr_t, void *, u32);
 extern s32		osPiWriteIo(u32, u32);
 extern s32		osPiReadIo(u32, u32 *);
 extern s32		osPiStartDma(OSIoMesg *, s32, s32, uintptr_t, void *, u32,
 				     OSMesgQueue *);
+#else
+extern s32		osPiRawStartDma(s32, u32, void *, u32);
+extern s32		osPiWriteIo(u32, u32);
+extern s32		osPiReadIo(u32, u32 *);
+extern s32		osPiStartDma(OSIoMesg *, s32, s32, u32, void *, u32,
+				     OSMesgQueue *);
+#endif
 extern void		osCreatePiManager(OSPri, OSMesgQueue *, OSMesg *, s32);
 
 /* Video interface (Vi) */

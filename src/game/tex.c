@@ -4,6 +4,9 @@
 #include "lv.h"
 #include "image.h"
 #include "tex.h"
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "unk_092E50.h"
+#include "port_game.h"
 
 s32 g_TexLutMode;
 s32 dword_CODE_bss_8008D144; // unused/padding
@@ -253,14 +256,12 @@ s32 texGetWidthAtLod(struct tex *tex, s32 lod)
             }
         }
 
-#ifndef TARGET_N64
         /* This miss is routine after a mission change: the per-stage cache is
          * reset but persistent model-pool records are reused, and returning 1
          * here collapsed every lod to 1x1 (tiled texture corruption). Texture
          * dimensions are global per image, so the persistent mirror in image.c
          * is always a valid answer. */
         {
-            extern s32 portTexLodLookup(s32 texturenum, s32 lod, s32 wantheight);
             s32 v = portTexLodLookup(tex->texturenum, lod, 0);
 
             if (v > 0)
@@ -268,7 +269,6 @@ s32 texGetWidthAtLod(struct tex *tex, s32 lod)
                 return v;
             }
         }
-#endif
 
         return 1;
     }
@@ -302,14 +302,12 @@ s32 texGetHeightAtLod(struct tex *tex, s32 lod)
             }
         }
 
-#ifndef TARGET_N64
         /* This miss is routine after a mission change: the per-stage cache is
          * reset but persistent model-pool records are reused, and returning 1
          * here collapsed every lod to 1x1 (tiled texture corruption). Texture
          * dimensions are global per image, so the persistent mirror in image.c
          * is always a valid answer. */
         {
-            extern s32 portTexLodLookup(s32 texturenum, s32 lod, s32 wantheight);
             s32 v = portTexLodLookup(tex->texturenum, lod, 1);
 
             if (v > 0)
@@ -317,7 +315,6 @@ s32 texGetHeightAtLod(struct tex *tex, s32 lod)
                 return v;
             }
         }
-#endif
 
         return 1;
     }
@@ -830,17 +827,8 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
     s32         lightPending = FALSE;
     Gfx        *in           = src;
     Gfx        *out          = dst;
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    /* 64-bit: every source is an 8-byte N64 command stream (model files and
-     * the bg staging copy) while a host Gfx is 16 bytes. Read each command
-     * into `cur`; the body below then sees a normal host Gfx. */
-    const u32 *wire = (const u32 *) src;
-    Gfx        cur;
-#endif
-#ifndef TARGET_N64
     /* debug (GE_DUMP_BOND): per-conversion G_SETTEX accounting */
     s32 dbgSeen = 0, dbgFound = 0, dbgMissed = 0, dbgFirstMiss = -1;
-#endif
 
     count = srcsize >> 3;
 
@@ -853,19 +841,10 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
 
     while (count > 0)
     {
-#if UINTPTR_MAX > 0xFFFFFFFFu
-        cur.words.w0 = wire[0];
-        cur.words.w1 = wire[1];
-        in = &cur;
-#endif
-#ifdef TARGET_N64
-        switch (*(u8 *)in)
-#else
         /* PC port: byte 0 of a Gfx is only the w0 opcode on big-endian;
          * extract it from the word (same rule as the bg.c/lightfixture
          * walkers). */
         switch ((u8)(in->words.w0 >> 24))
-#endif
         {
             case G_NOOP:
                 if (!syncEmitted)
@@ -901,13 +880,10 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
                 texLoadFromTextureNum(texnum, texpool);
                 tex = texFindInPool(texnum, texpool);
 
-#ifndef TARGET_N64
                 { /* GE_TEXPAIR=1 debug: remember the data pointer and geometry
                    * each texnum resolves to, and report when the same texnum
                    * later resolves to a different record (a stale pool entry
                    * surviving a mission change). */
-                    extern char *getenv(const char *);
-                    extern int printf(const char *, ...);
                     static int pairdbg = -1;
                     static struct { s16 num; u8 *data; u8 w, h, fmt; } seen[512];
                     static s32 nseen;
@@ -947,9 +923,7 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
                         }
                     }
                 }
-#endif
 
-#ifndef TARGET_N64
                 dbgSeen++;
                 if (tex != NULL) {
                     dbgFound++;
@@ -957,7 +931,6 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
                     dbgMissed++;
                     if (dbgFirstMiss < 0) dbgFirstMiss = texnum;
                 }
-#endif
 
                 if (tex != NULL)
                 {
@@ -1094,9 +1067,7 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
 
                     if (check_if_imageID_is_light(texnum))
                     {
-#ifndef TARGET_N64
                         { extern s32 g_LightDbgTexnum; g_LightDbgTexnum = texnum; }
-#endif
                         lightFixtureEntryBegin(out);
                         lightPending = TRUE;
                     }
@@ -1126,14 +1097,10 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
             case 0xba:
                 if (valid)
                 {
-#ifdef TARGET_N64
-                    if ((((*(((s8 *)in) + 2)) == 17) || ((*(((s8 *)in) + 2)) == 20)) || ((*(((s8 *)in) + 2)) == 16))
-#else
                     /* PC port: byte 2 of w0 (the SETOTHERMODE_H shift field)
                      * must be read from the word on little-endian. */
                     if ((((s8)((in->words.w0 >> 8) & 0xFF)) == 17) || (((s8)((in->words.w0 >> 8) & 0xFF)) == 20)
                         || (((s8)((in->words.w0 >> 8) & 0xFF)) == 16))
-#endif
                     {
                         in++;
                     }
@@ -1153,29 +1120,22 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
                 break;
         }
 
-#if UINTPTR_MAX > 0xFFFFFFFFu
-        wire += 2;   /* one 8-byte command per iteration (the body's in++ is
-                      * just how the 32-bit code walks its own view) */
-#endif
         count--;
     }
 
-#ifndef TARGET_N64
     if (dbgSeen != 0) {
-        extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
         f32 v[5];
         v[0] = (f32)dbgSeen; v[1] = (f32)dbgFound; v[2] = (f32)dbgMissed;
         v[3] = (f32)dbgFirstMiss; v[4] = (f32)srcsize;
         ge_dbg_vec("texgdl seen/found/miss/first/srcsz", v, 5);
     }
-#endif
 
     if (lightPending)
     {
         lightFixtureEntryEnd(out);
     }
 
-    return (s32) ((u8 *) out - (u8 *) dst);
+    return ((s32)out) - ((s32)dst);
 }
 
 
@@ -1184,22 +1144,28 @@ s32 texLoadFromGdl(Gfx *src, s32 srcsize, Gfx *dst, void *texpool)
 */
 void texCopyGdls(Gfx *arg0, Gfx *arg1, s32 arg2)
 {
-    s32 n = (arg2 >> 3);
-    /* byte-addressed: the buffers are 8-byte N64 command streams, not host
-     * Gfx arrays (a Gfx is 16 bytes on a 64-bit host). */
-    const u32 *s = (const u32 *) ((u8 *) arg0 + (u32) (n - 1) * 8u);
-    u32 *d = (u32 *) ((u8 *) arg1 + (u32) (n - 1) * 8u);
+    arg2 = (arg2 >> 3);
+    arg0 = arg0 + (arg2 - 1);
+    arg1 = arg1 + (arg2 - 1);
 
-    while (n-- > 0)
+    while (arg2--)
     {
-        u32 w0 = s[0];
-        u32 w1 = s[1];
+        /* PC: the only callers are the room loaders (bg.c), staging the
+         * decompressed room GDL, whose words are big-endian. Convert to native
+         * words during the staging copy, since every walker reads words
+         * natively and raw BE commands would otherwise pass through. */
+        {
+            const u32 *s = (const u32 *) arg0;
+            u32 *d = (u32 *) arg1;
+            u32 w0 = s[0];
+            u32 w1 = s[1];
 
-        d[0] = (w0 >> 24) | ((w0 >> 8) & 0xFF00u) |
-               ((w0 & 0xFF00u) << 8) | (w0 << 24);
-        d[1] = (w1 >> 24) | ((w1 >> 8) & 0xFF00u) |
-               ((w1 & 0xFF00u) << 8) | (w1 << 24);
-        s -= 2;
-        d -= 2;
+            d[0] = (w0 >> 24) | ((w0 >> 8) & 0xFF00u) |
+                   ((w0 & 0xFF00u) << 8) | (w0 << 24);
+            d[1] = (w1 >> 24) | ((w1 >> 8) & 0xFF00u) |
+                   ((w1 & 0xFF00u) << 8) | (w1 << 24);
+        }
+        arg1--;
+        arg0--;
     }
 }

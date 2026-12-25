@@ -1,9 +1,12 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
+#include <stdio.h>
 #include <music.h>
 #include "music_0D2720.h"
 #include "options.h"
 #include "mp_music.h"
 #include "lv.h"
+#include "port_game.h"
 
 #ifdef VERSION_EU
 #define MP_MUSIC_FRAMERATE 50
@@ -58,6 +61,16 @@ void set_missionstate(MISSION_STATE_ID arg0)
     s32 old_mission_state = mission_state;
 
     mission_state = arg0;
+    {   /* GE_MUSICDBG=1: every mission music state change (2 / 5 = the X track) */
+        static s32 dbg = -1;
+
+        portEnvSet("GE_MUSICDBG", &dbg);
+        if (dbg)
+        {
+            fprintf(stderr, "ge: music: state %d -> %d gt=%d stage=%d xtrack=%d\n", (int) old_mission_state, (int) arg0,
+                    (int) g_GlobalTimer, (int) stageMusicID, (int) musicGetXTrackForStage(stageMusicID));
+        }
+    }
 
     switch (old_mission_state)
     {
@@ -306,6 +319,21 @@ void set_missionstate(MISSION_STATE_ID arg0)
     osSyncPrintf("Invalid current music state %d\n", arg0);
 #endif
 
+    {   /* CO-OP: a player's death sets MISSION_STATE_6 (the MP death jingle)
+         * while the mission goes on, and an alarm / timed-track slot then asks
+         * reset_all_music_slots for 5 or 2 - transitions Rare never wrote
+         * (deathmatch has no slots; solo ends on a death). The N64 trap below
+         * froze the game for good (Murk: host hang in Facility after the gas
+         * killed player 1). Keep the new state, change no music, say so once. */
+        static s32 warned;
+
+        if (!warned)
+        {
+            warned = 1;
+            fprintf(stderr, "ge: music: no transition %d -> %d (kept, music unchanged)\n", (int) old_mission_state, (int) arg0);
+        }
+        return;
+    }
     while(1)
     {
         // error
@@ -317,11 +345,9 @@ void set_missionstate(MISSION_STATE_ID arg0)
 
 void sub_GAME_7F0C11FC(s32 stagenum)
 {
-#ifndef TARGET_N64
     /* Mission load: nothing from the previous mission may still be
      * sounding (see portMusicKillAll in music.c). */
     portMusicKillAll();
-#endif
     musicTrack1Stop();
     musicTrack2Stop();
     musicTrack3Stop();

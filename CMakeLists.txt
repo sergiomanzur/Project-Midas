@@ -1,54 +1,61 @@
 cmake_minimum_required(VERSION 3.16)
 project(ge007 C)
 
-# GoldenEye PC port build (docs/port/PORT-PLAN.md). The desktop lane is 32-bit,
-# which defuses the codebase's pointer<->s32 casts and keeps Gfx 8 bytes.
-# The N64 ROM build stays on the classic Makefile; this file also builds the
-# Android shell library (libmain.so) with SDL2 + GLES3 for arm64-v8a and
-# armeabi-v7a. The shipped APK is universal: both ABIs in one file.
-#
-# The ARM64 lane uses the LP64 model: ROM-served setup/model/bank data is
-# converted to host structs, and game-owned memory stays in the low 32-bit
-# arena because display lists and the audio microcode still carry 32-bit
-# addresses. The compiled-in asset lane remains i386-only.
-
-# Android: pinned SDL2 source is added before the root compile flags below, so
+# Android: pinned SDL3 source is added before the root compile flags below, so
 # the dependency is not built with GE's decompiled-code options/definitions.
-include(cmake/android-sdl2.cmake)
+include(cmake/android-sdl3.cmake)
+
+# GoldenEye PC port build (docs/port/PORT-PLAN.md). The process is 64-bit and
+# the game's data is pinned below 0x80000000 so its pointer<->s32 casts stay
+# exact and Gfx stays 8 bytes (docs/port/sdl3-x64-migration.md section 1).
+# The game is built from here only; the Makefile just prepares the assets.
 
 set(CMAKE_C_STANDARD 11)
 
-if(ANDROID)
-    # arm64-v8a is the primary Android target. armeabi-v7a is the 32-bit
-    # bring-up kept for older devices: it must never be the release's only ABI
-    # (that is what made v1.0.1 uninstallable on 64-bit-only phones), but the
-    # universal APK carries both.
-    if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64")
-        # x86_64 is developer-only (emulator): the same LP64 engine as arm64.
-        set(GE_ANDROID_ARM64 ON)
-        message(STATUS "Android ABI: arm64-v8a (primary)")
-    elseif(CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
-        set(GE_ANDROID_ARM32_EXPERIMENTAL ON)
-        message(WARNING
-            "Android ABI armeabi-v7a is the 32-bit compatibility lane. "
-            "arm64-v8a is the primary target; armeabi-v7a remains experimental.")
-    else()
-        message(FATAL_ERROR
-            "Unsupported Android ABI '${CMAKE_ANDROID_ARCH_ABI}'. "
-            "Use arm64-v8a (primary) or armeabi-v7a (experimental).")
-    endif()
-
-    option(GE_ANDROID_ARM32_RELAXED_TYPES
-        "arm32 only: downgrade GCC-era pointer/int conversion diagnostics (experimental, not a correctness claim)" OFF)
-    if(GE_ANDROID_ARM32_RELAXED_TYPES AND NOT GE_ANDROID_ARM32_EXPERIMENTAL)
-        message(FATAL_ERROR "GE_ANDROID_ARM32_RELAXED_TYPES is armeabi-v7a only")
+# GE_CCACHE: compile through ccache (a rebuild after a branch switch or a
+# clean then costs seconds). Opt-in: OFF (the default) leaves the compile
+# commands as they are even where ccache happens to be installed; AUTO = use
+# it if found; ON = required. A launcher given on the command line
+# (-DCMAKE_C_COMPILER_LAUNCHER=...) is left alone. Not covered: the asset
+# objects below (custom commands, not through the launcher), and the .incbin
+# TUs (port/src/segments.c, port/src/ramrom_data.c) are a known hazard -
+# ccache keys on the preprocessed source, which does not contain the bytes an
+# .incbin pulls in, and whether it spots the directive inside an asm("...")
+# string depends on its version (not tested here: no ccache on the machine
+# this was written on). With it on, make sure those two recompile when the
+# data they embed changes.
+set(GE_CCACHE OFF CACHE STRING "Compile through ccache: OFF (default), AUTO (if found), ON (required)")
+set_property(CACHE GE_CCACHE PROPERTY STRINGS OFF AUTO ON)
+if(GE_CCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(GE_CCACHE_PROGRAM ccache)
+    if(GE_CCACHE_PROGRAM)
+        set(CMAKE_C_COMPILER_LAUNCHER ${GE_CCACHE_PROGRAM})
+        set(CMAKE_CXX_COMPILER_LAUNCHER ${GE_CCACHE_PROGRAM})
+        message(STATUS "GE_CCACHE: compiling through ${GE_CCACHE_PROGRAM}")
+    elseif(NOT GE_CCACHE STREQUAL "AUTO")
+        message(FATAL_ERROR "GE_CCACHE=${GE_CCACHE} but no ccache was found (install it, or -DGE_CCACHE=OFF)")
     endif()
 endif()
 
+# GE_32BIT: the pre-x64 i386 build (-m32 everywhere, i386 PE symbol prefix,
+# i386 SDL), kept so testers can A/B against the 64-bit one.
+# cmake/mingw-i686.cmake turns it on; the default native build is 64-bit.
+option(GE_32BIT "32-bit (i386) build with the old -m32 flags" OFF)
+# A toolchain that is already 32-bit (MSYS2 mingw32, a native i686 compiler)
+# needs the same i386 symbol prefix, SDL triple and fallback rule.
+if(NOT ANDROID AND CMAKE_SIZEOF_VOID_P EQUAL 4)
+    set(GE_32BIT ON CACHE BOOL "32-bit (i386) build with the old -m32 flags" FORCE)
+endif()
 if(ANDROID)
-    # Both Android ABIs put every object into libmain.so, so PIC is mandatory.
-    # No -m32/-msse2/-mfpmath=sse here (i386-only; the ARM FPU round-to-nearest
-    # already matches the N64's float behaviour for these paths).
+    if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64")
+        message(STATUS "Android ABI: ${CMAKE_ANDROID_ARCH_ABI} (64-bit, 16 KB page aligned)")
+    elseif(CMAKE_ANDROID_ARCH_ABI STREQUAL "armeabi-v7a")
+        message(STATUS "Android ABI: armeabi-v7a (32-bit compatibility lane)")
+    else()
+        message(FATAL_ERROR
+            "Unsupported Android ABI '${CMAKE_ANDROID_ARCH_ABI}'. "
+            "Use arm64-v8a, armeabi-v7a, or x86_64.")
+    endif()
     add_compile_options(
         -fPIC
         -fno-strict-aliasing
@@ -64,75 +71,104 @@ if(ANDROID)
         $<$<COMPILE_LANGUAGE:C>:-ffreestanding>
         $<$<COMPILE_LANGUAGE:C>:-fms-extensions>
         $<$<COMPILE_LANGUAGE:C>:-fcommon>
+        $<$<COMPILE_LANGUAGE:C>:-include>
+        "$<$<COMPILE_LANGUAGE:C>:${CMAKE_SOURCE_DIR}/src/game/port_mathbuiltins.h>"
     )
-    if(GE_ANDROID_ARM32_RELAXED_TYPES)
-        message(WARNING "Experimental arm32: GCC-era pointer/int diagnostics are downgraded")
-        add_compile_options(
-            $<$<COMPILE_LANGUAGE:C>:-Wno-int-conversion>
-            $<$<COMPILE_LANGUAGE:C>:-Wno-incompatible-pointer-types>)
-    endif()
 else()
-    add_compile_options(
-        -m32
-        # Use SSE scalar floats so every operation rounds to single precision like
-        # the N64 FPU; x87's 80-bit excess precision flips borderline comparisons
-        # (it broke the stan.c tile-walk edge test and room visibility in Egypt).
-        -msse2
-        -mfpmath=sse
-        -fno-strict-aliasing
-        -fwrapv
-        -funsigned-char
-        # crash-handler EBP-chain walk (port/src/main.c) needs real frame pointers
-        -fno-omit-frame-pointer
-        # DWARF in every build (incl. Windows PE): zero runtime cost, and it
-        # upgrades crash symbolization from symbol+offset to file:line
-        # (addr2line/gdb work on the exe directly)
-        -g
-        # -O2, keeping the flags that defuse decompiled-code UB (-fno-strict-aliasing
-        # -fwrapv -funsigned-char -msse2 -mfpmath=sse); verified pixel-identical to
-        # the old -Og build (see docs/port/optimisation-inventory.md).
-        -O2
-        # (Audit recipe: swap the -w below for -Wreturn-type and rebuild, since
-        # falling off a non-void function is live UB at -O2. Keep the tree clean.)
-        -w
-        # C-only: game code is self-contained against repo-local headers;
-        # fast3d C++ needs hosted stdlib and no ms-extensions quirks.
-        $<$<COMPILE_LANGUAGE:C>:-ffreestanding>
-        $<$<COMPILE_LANGUAGE:C>:-fms-extensions>
-        $<$<COMPILE_LANGUAGE:C>:-fcommon>
-    )
+if(GE_32BIT)
+    add_compile_options(-m32)
+endif()
+
+add_compile_options(
+    # Use SSE scalar floats so every operation rounds to single precision like
+    # the N64 FPU; x87's 80-bit excess precision flips borderline comparisons
+    # (it broke the stan.c tile-walk edge test and room visibility in Egypt).
+    -msse2
+    -mfpmath=sse
+    -fno-strict-aliasing
+    -fwrapv
+    -funsigned-char
+    # crash-handler EBP-chain walk (port/src/main.c) needs real frame pointers
+    -fno-omit-frame-pointer
+    # DWARF in every build (incl. Windows PE): zero runtime cost, and it
+    # upgrades crash symbolization from symbol+offset to file:line
+    # (addr2line/gdb work on the exe directly)
+    -g
+    # -O2, keeping the flags that defuse decompiled-code UB (-fno-strict-aliasing
+    # -fwrapv -funsigned-char -msse2 -mfpmath=sse); verified pixel-identical to
+    # the old -Og build (see docs/port/optimisation-inventory.md).
+    -O2
+    # (Audit recipe: swap the -w below for -Wreturn-type and rebuild, since
+    # falling off a non-void function is live UB at -O2. Keep the tree clean.)
+    -w
+    # C-only: game code is self-contained against repo-local headers;
+    # fast3d C++ needs hosted stdlib and no ms-extensions quirks.
+    $<$<COMPILE_LANGUAGE:C>:-Wno-error=implicit-function-declaration>
+    $<$<COMPILE_LANGUAGE:C>:-Wno-error=incompatible-pointer-types>
+    $<$<COMPILE_LANGUAGE:C>:-Wno-error=int-conversion>
+    $<$<COMPILE_LANGUAGE:C>:-ffreestanding>
+    $<$<COMPILE_LANGUAGE:C>:-fms-extensions>
+    $<$<COMPILE_LANGUAGE:C>:-fcommon>
+    # -ffreestanding also drops GCC's builtins: give sqrtf back (bit-exact,
+    # see the header). Two items, not SHELL:, so a path with spaces survives.
+    $<$<COMPILE_LANGUAGE:C>:-include>
+    "$<$<COMPILE_LANGUAGE:C>:${CMAKE_SOURCE_DIR}/src/game/port_mathbuiltins.h>"
+)
+endif()
+# GE_EXTRA_OPT (empty by default): flags added AFTER the -O2 above, so they win -
+# e.g. "-march=ivybridge;-O3" for one machine's CPU
+# (2026-11-20 benchmark). Never an FMA target (-march=haswell / broadwell or
+# newer): fused multiply-adds round differently from the players' builds - a
+# desync risk; ivybridge has AVX and no FMA.
+set(GE_EXTRA_OPT "" CACHE STRING "Compiler flags appended after -O2 (a ;-list), e.g. -march=ivybridge;-O3")
+if(GE_EXTRA_OPT)
+    add_compile_options(${GE_EXTRA_OPT})
 endif()
 # -no-pie: the compiled-in asset objects (below) are built -fno-pic so their
 # pointer-laden .data needs no PIC indirection; a PIE final link would reject
-# their R_386_32 relocations. MinGW PE has no PIE concept and its gcc driver
-# rejects the flag, so it is ELF-only.
+# their R_386_32 / R_X86_64_32 relocations. MinGW PE has no PIE concept and
+# its gcc driver rejects the flag, so it is ELF-only.
+# The exe image is itself DL memory (static display lists, oddtextures.c),
+# so both platforms pin it at 0x10000000: above the N64 segment range that
+# gfx_pc.cpp seg_addr tells apart from host addresses, below the 0x20000000
+# memp arena (pcsched.c).
 if(ANDROID)
-    # libmain.so is a shared object, not a PIE executable: PIC on the objects
-    # plus the default -shared link. 16 KB ELF segment alignment is required by
-    # Android 15+ arm64 devices (NDK r26 needs it requested explicitly; r27+
-    # defaults to it, where this is a harmless no-op). armeabi-v7a remains on
-    # 4 KB pages.
-    if(GE_ANDROID_ARM64)
+    if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR CMAKE_ANDROID_ARCH_ABI STREQUAL "x86_64")
+        # Android 15+ 16 KB page-size alignment requirement for 64-bit shared libraries.
         add_link_options(-Wl,-z,max-page-size=16384 -Wl,-z,common-page-size=16384)
     endif()
 elseif(WIN32)
-    # Statically link libstdc++/libgcc so the exe needs no extra DLLs, set the
-    # image base above the N64 segment range so gfx_pc.cpp seg_addr can tell
-    # addresses from segment refs, and use a 16MB stack (recursive room/portal
-    # walks overflow 1MB).
-    add_link_options(-m32 -static-libgcc -static-libstdc++
+    if(GE_32BIT)
+        add_link_options(-m32)
+    endif()
+    # Statically link libstdc++/libgcc so the exe needs no extra DLLs, pin the
+    # image base (--disable-dynamicbase, or the x64 loader may put a PE32+
+    # image above 4 GB), and use a 16MB stack (recursive room/portal walks
+    # overflow 1MB).
+    add_link_options(-static-libgcc -static-libstdc++
                      -Wl,--image-base=0x10000000 -Wl,--disable-dynamicbase
-                     -Wl,--stack,16777216)
+                     -Wl,--stack,16777216
+                     -Wl,-Map=${CMAKE_BINARY_DIR}/ge.map)
     link_libraries(dbghelp)
 else()
-    add_link_options(-m32 -no-pie)
+    if(GE_32BIT)
+        add_link_options(-m32)
+    endif()
+    # ELF, both widths: the default bases (0x08048000 i386, 0x400000 x86-64)
+    # put static display lists in the N64 segment-word range (top byte 8, or
+    # segment 1 once an x86-64 image passes 12 MB), which seg_addr's window
+    # check rejects, so set the base.
+    add_link_options(-no-pie -Wl,-Ttext-segment=0x10000000)
 endif()
 
-add_compile_definitions(
+# The game's defines and include path, once: the tree's own (here) and the
+# asset objects' hand-built command line (ASSET_C_FLAGS below) both use them.
+set(GE_DEFS
     VERSION_US LANG_US REFRESH_NTSC
     LEFTOVERDEBUG LEFTOVERSPECTRUM BUGFIX_R0
     NONMATCHING AVOID_UB _LANGUAGE_C
 )
+add_compile_definitions(${GE_DEFS})
 # Simulants (multiplayer bots) and the third-person camera, ported from
 # GoldenEye 007 Plus. Gameplay-visible, so it can be switched off for stock behaviour.
 option(GE_MODDED_CHEATS "Enable simulants and third-person camera" ON)
@@ -148,8 +184,9 @@ endif()
 # port/include: shim<->scheduler interface (port_libultra.h). src/libultra:
 # lets vitbl.c resolve <io/viint.h>. Both appended LAST, so no include that
 # resolved before can be shadowed.
-include_directories(. include include/ultra64 include/PR src src/game src/inflate
+set(GE_INCLUDE_DIRS . include include/ultra64 include/PR src src/game src/inflate
                     port/include src/libultra)
+include_directories(${GE_INCLUDE_DIRS})
 
 # Game logic: everything in src/game.
 file(GLOB GAME_SRC CONFIGURE_DEPENDS src/game/*.c)
@@ -254,110 +291,129 @@ set(GU_SRC
 #
 # Known caveats: bg .c interior point tables, ANIM_DATA_* streams and
 # oddtextures texel data are big-endian blobs.
+# Pointer width: the -fno-toplevel-reorder/-malign-data=abi layout matches the
+# N64 file only with 4-byte pointers, so the SEG models kept in the exe
+# (PORT_ASSET_KEEP_SYMS) are 32-bit-only; the 64-bit build serves them from
+# the ROM. -fno-pic on x86-64 needs the -no-pie link above.
+if(GE_32BIT)
+    set(ASSET_C_ARCH -m32)
+else()
+    set(ASSET_C_ARCH)
+endif()
 set(ASSET_C_FLAGS
-    -m32 -malign-data=abi
+    -std=gnu11
+    ${ASSET_C_ARCH} -malign-data=abi
     -fms-extensions -ffreestanding -fno-strict-aliasing -fwrapv -funsigned-char
     -fno-common -fno-zero-initialized-in-bss -fno-toplevel-reorder -fno-pic
-    -Og -w
-    -DVERSION_US -DLANG_US -DREFRESH_NTSC
-    -DLEFTOVERDEBUG -DLEFTOVERSPECTRUM -DBUGFIX_R0
-    -DNONMATCHING -DAVOID_UB -D_LANGUAGE_C
-    -I${CMAKE_SOURCE_DIR}
-    -I${CMAKE_SOURCE_DIR}/include
-    -I${CMAKE_SOURCE_DIR}/include/ultra64
-    -I${CMAKE_SOURCE_DIR}/include/PR
-    -I${CMAKE_SOURCE_DIR}/src
-    -I${CMAKE_SOURCE_DIR}/src/game
-    -I${CMAKE_SOURCE_DIR}/src/inflate
-    -I${CMAKE_SOURCE_DIR}/port/include
-    -I${CMAKE_SOURCE_DIR}/src/libultra)
+    -Og -w)
+# the tree's defines and include path (GE_DEFS / GE_INCLUDE_DIRS above), spelled for a command line
+foreach(d ${GE_DEFS})
+    list(APPEND ASSET_C_FLAGS -D${d})
+endforeach()
+foreach(i ${GE_INCLUDE_DIRS})
+    if(i STREQUAL ".")
+        list(APPEND ASSET_C_FLAGS -I${CMAKE_SOURCE_DIR})
+    else()
+        list(APPEND ASSET_C_FLAGS -I${CMAKE_SOURCE_DIR}/${i})
+    endif()
+endforeach()
 
-if(ANDROID)
-    # The asset lane below is an i386/GCC layout contract: each TU is compiled
-    # -fno-pic and objcopy'd so load_object_fill_header can find structures by
-    # .data offset, with -malign-data=abi reproducing the N64 file layout. That
-    # contract is unverified on arm64/LLVM and pointer-size changes are owned by
-    # the separate ARM64 engine audit, so Android builds ROM-only and does not
-    # compile any asset TUs. (No fake data: the ROM path is mandatory.)
-    set(ASSET_OBJS)
-    message(STATUS "Android: compiled-in asset TUs disabled (i386 layout contract); ROM-only")
-else()
 if(NOT CMAKE_OBJCOPY)
     set(CMAKE_OBJCOPY objcopy)
 endif()
 set(ASSET_OBJ_DIR ${CMAKE_BINARY_DIR}/asset_obj)
 file(MAKE_DIRECTORY ${ASSET_OBJ_DIR})
 
-# i386 PE/COFF prefixes C symbols with `_` (ELF doesn't), so add it here to the
-# manifest's C-level names before objcopy uses them (like
+# i386 PE/COFF prefixes C symbols with `_` (x86-64 PE and ELF don't), so add
+# it here to the manifest's C-level names before objcopy uses them (like
 # port/include/asmsym.h).
-if(WIN32)
+if(WIN32 AND GE_32BIT)
     set(ASSET_SYM_PREFIX "_")
 else()
     set(ASSET_SYM_PREFIX "")
 endif()
 
-# NOTE: setup ai-list bytes are built from aicommands2.h's macros, so it must
-# stay in these DEPENDS; if an AI macro edit has no effect, check the asset
-# object is stale.
-# Asset TU whose C defines the file symbol itself (stan/setup/brief/text):
-# localize everything else.
 # Every asset comes from the user's ROM except three inline-texture menu models
 # (PORT_ASSET_OBJS_KEEP); with GE_ROMDATA_FALLBACK=OFF the rest are dropped and
 # their weak file symbols resolve to NULL (ob_end.seg always lives in ob_seg.s).
-set(PORT_ASSET_KEEP_SYMS PlegalpageZ PnintendologoZ PgoldeneyelogoZ)
+set(PORT_ASSET_KEEP_SYMS "") # empty: the inline-texture menu models are served from the ROM too (romfile_model.c)
 function(port_asset_record obj sym)
-    if(${sym} IN_LIST PORT_ASSET_KEEP_SYMS)
+    if(PORT_ASSET_KEEP_SYMS AND ${sym} IN_LIST PORT_ASSET_KEEP_SYMS)
         set_property(GLOBAL APPEND PROPERTY PORT_ASSET_OBJS_KEEP ${obj})
     else()
         set_property(GLOBAL APPEND PROPERTY PORT_ASSET_OBJS_SERVED ${obj})
     endif()
 endfunction()
 
-function(port_add_asset_direct src sym)
+# An asset object's dependencies: the compiler's own list of every header the
+# TU read (a depfile), where the generator takes one from a custom command -
+# Ninja always, the Makefile generators from CMake 3.20. Elsewhere, the old
+# hand-kept list: the source and the four headers the asset data is built
+# from (setup ai-list bytes come from aicommands2.h's macros, so it must stay
+# in it; if an AI macro edit has no effect there, the asset object is stale).
+if(CMAKE_GENERATOR MATCHES "Ninja" OR
+   (CMAKE_GENERATOR MATCHES "Makefiles" AND NOT CMAKE_VERSION VERSION_LESS 3.20))
+    set(ASSET_DEPFILES ON)
+else()
+    set(ASSET_DEPFILES OFF)
+endif()
+set(ASSET_HEADER_DEPS
+    ${CMAKE_SOURCE_DIR}/src/bondtypes.h
+    ${CMAKE_SOURCE_DIR}/src/bondconstants.h
+    ${CMAKE_SOURCE_DIR}/src/bondaicommands.h
+    ${CMAKE_SOURCE_DIR}/src/aicommands2.h)
+
+# One asset TU -> asset_obj/<sym>.o with only its file symbol global. ARGN =
+# extra objcopy arguments (port_add_asset_seg's --add-symbol).
+function(port_add_asset src sym)
     set(obj ${ASSET_OBJ_DIR}/${sym}.o)
+    if(ASSET_DEPFILES)
+        # the depfile names the object as Ninja knows it: relative to the build tree
+        file(RELATIVE_PATH objrel ${CMAKE_BINARY_DIR} ${obj})
+        set(depflags -MD -MT ${objrel} -MF ${obj}.d)
+        set(depargs DEPENDS ${CMAKE_SOURCE_DIR}/${src} DEPFILE ${obj}.d)
+    else()
+        set(depflags)
+        set(depargs DEPENDS ${CMAKE_SOURCE_DIR}/${src} ${ASSET_HEADER_DEPS})
+    endif()
     add_custom_command(OUTPUT ${obj}
-        COMMAND ${CMAKE_C_COMPILER} ${ASSET_C_FLAGS} -c ${CMAKE_SOURCE_DIR}/${src} -o ${obj}.raw
-        COMMAND ${CMAKE_OBJCOPY} -G ${ASSET_SYM_PREFIX}${sym} ${obj}.raw ${obj}
-        DEPENDS ${CMAKE_SOURCE_DIR}/${src}
-                ${CMAKE_SOURCE_DIR}/src/bondtypes.h
-                ${CMAKE_SOURCE_DIR}/src/bondconstants.h
-                ${CMAKE_SOURCE_DIR}/src/bondaicommands.h
-                ${CMAKE_SOURCE_DIR}/src/aicommands2.h
+        COMMAND ${CMAKE_C_COMPILER} ${ASSET_C_FLAGS} ${depflags} -c ${CMAKE_SOURCE_DIR}/${src} -o ${obj}.raw
+        COMMAND ${CMAKE_OBJCOPY} -G ${ASSET_SYM_PREFIX}${sym} ${ARGN} ${obj}.raw ${obj}
+        ${depargs}
         COMMENT "asset ${sym}" VERBATIM)
     port_asset_record(${obj} ${sym})
+endfunction()
+
+# Asset TU whose C defines the file symbol itself (stan/setup/brief/text):
+# localize everything else.
+function(port_add_asset_direct src sym)
+    port_add_asset(${src} ${sym})
 endfunction()
 
 # Asset TU with no file symbol of its own (Model.c, bg .c): localize all
 # internals and plant the file symbol at .data offset 0 (the file start).
 function(port_add_asset_seg src sym)
-    set(obj ${ASSET_OBJ_DIR}/${sym}.o)
-    add_custom_command(OUTPUT ${obj}
-        COMMAND ${CMAKE_C_COMPILER} ${ASSET_C_FLAGS} -c ${CMAKE_SOURCE_DIR}/${src} -o ${obj}.raw
-        COMMAND ${CMAKE_OBJCOPY} -G ${ASSET_SYM_PREFIX}${sym} --add-symbol ${ASSET_SYM_PREFIX}${sym}=.data:0,global,object ${obj}.raw ${obj}
-        DEPENDS ${CMAKE_SOURCE_DIR}/${src}
-                ${CMAKE_SOURCE_DIR}/src/bondtypes.h
-                ${CMAKE_SOURCE_DIR}/src/bondconstants.h
-                ${CMAKE_SOURCE_DIR}/src/bondaicommands.h
-                ${CMAKE_SOURCE_DIR}/src/aicommands2.h
-        COMMENT "asset ${sym}" VERBATIM)
-    port_asset_record(${obj} ${sym})
+    port_add_asset(${src} ${sym} --add-symbol ${ASSET_SYM_PREFIX}${sym}=.data:0,global,object)
 endfunction()
 
-include(${CMAKE_SOURCE_DIR}/port/generated/asset_manifest.cmake)
-get_property(ASSET_OBJS_KEEP GLOBAL PROPERTY PORT_ASSET_OBJS_KEEP)
-get_property(ASSET_OBJS_SERVED GLOBAL PROPERTY PORT_ASSET_OBJS_SERVED)
-# GE_ROMDATA_FALLBACK OFF: drop the served asset objects (models/bg/setups/
-# stans/text/briefs) - the exe then carries none of Rare's data and the ROM
-# is mandatory. ON keeps them for the GE_ROMDATA=0 / missing-ROM fallback.
-if(GE_ROMDATA_FALLBACK)
-    set(ASSET_OBJS ${ASSET_OBJS_KEEP} ${ASSET_OBJS_SERVED})
+if(ANDROID)
+    # Android always serves assets from the user's ROM; never build compiled-in asset objects.
+    set(ASSET_OBJS)
 else()
-    set(ASSET_OBJS ${ASSET_OBJS_KEEP})
-    message(STATUS "GE_ROMDATA_FALLBACK=OFF: dropping the served asset objects from the exe (ROM mandatory)")
+    include(${CMAKE_SOURCE_DIR}/port/generated/asset_manifest.cmake)
+    get_property(ASSET_OBJS_KEEP GLOBAL PROPERTY PORT_ASSET_OBJS_KEEP)
+    get_property(ASSET_OBJS_SERVED GLOBAL PROPERTY PORT_ASSET_OBJS_SERVED)
+    # GE_ROMDATA_FALLBACK OFF: drop the served asset objects (models/bg/setups/
+    # stans/text/briefs) - the exe then carries none of Rare's data and the ROM
+    # is mandatory. ON keeps them for the GE_ROMDATA=0 / missing-ROM fallback.
+    if(GE_ROMDATA_FALLBACK)
+        set(ASSET_OBJS ${ASSET_OBJS_KEEP} ${ASSET_OBJS_SERVED})
+    else()
+        set(ASSET_OBJS ${ASSET_OBJS_KEEP})
+        message(STATUS "GE_ROMDATA_FALLBACK=OFF: dropping the served asset objects from the exe (ROM mandatory)")
+    endif()
+    set_source_files_properties(${ASSET_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 endif()
-set_source_files_properties(${ASSET_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
-endif() # ANDROID asset lane
 
 # Loose single-TU asset data (unique symbol names; compiled like game code):
 set(ASSET_LOOSE_SRC
@@ -385,20 +441,15 @@ set_source_files_properties(assets/animationtable_data.c assets/animationtable_e
 # Port layer (grows as PD-derived pieces land; see docs/port/).
 file(GLOB PORT_SRC CONFIGURE_DEPENDS port/src/*.c)
 
-# GE_HEADLESS: no SDL at all (null renderer, silent audio), for the Linux -m32
-# ASan build where no 32-bit SDL exists. GE_SANITIZE adds ASan+UBSan (Linux gcc
-# only).
+# GE_HEADLESS: no SDL at all (null renderer, silent audio), e.g. for a
+# GE_32BIT ASan build where no 32-bit SDL exists. GE_SANITIZE adds ASan+UBSan
+# (Linux gcc only).
 option(GE_HEADLESS "Build without SDL (null renderer, no audio)" OFF)
 option(GE_SANITIZE "AddressSanitizer + UBSan build (implies headless)" OFF)
-if(ANDROID AND GE_SANITIZE)
-    # NDK ASan needs a wrap.sh/run-as setup and a device-side runtime; not wired
-    # into the Android shell yet. Fail rather than silently build uninstrumented.
-    message(FATAL_ERROR "GE_SANITIZE is not wired up for Android in this build")
-endif()
 if(GE_SANITIZE)
     # Only default to headless when GE_VIDEO wasn't explicitly requested -
-    # a GE_VIDEO=ON + GE_SANITIZE=ON build (real fast3d/SDL2 renderer,
-    # e.g. via Docker's from-source 32-bit SDL2) must NOT also pull in
+    # a GE_VIDEO=ON + GE_SANITIZE=ON build (real fast3d/SDL3 renderer,
+    # e.g. via Docker's from-source 32-bit SDL3) must NOT also pull in
     # headless_stubs.c, or duplicate-definition link errors result
     # (ge_sky_push, gfx_texture_cache_* defined in both gfx_pc.cpp and
     # headless_stubs.c).
@@ -407,7 +458,11 @@ if(GE_SANITIZE)
     endif()
     # -g3 gives file:line in reports and no-sanitize-recover=all makes every UBSan
     # finding fatal; if deliberate decomp UB floods it, exempt specific checks here.
+    # alignment is exempt: on 64-bit the rwdata slots (4-byte words) and the
+    # setup/intro records are read through structs with 8-byte members, which
+    # x86-64 and arm64 handle (docs/port/sdl3-x64-migration.md 1.6).
     add_compile_options(-g3 -fsanitize=address -fsanitize=undefined
+                        -fno-sanitize=alignment
                         -fno-omit-frame-pointer -fno-sanitize-recover=all)
     add_link_options(-fsanitize=address -fsanitize=undefined)
     # ASan redzones put gaps between globals and break animdata's contiguous
@@ -419,12 +474,18 @@ if(GE_SANITIZE)
         assets/font_dl.c assets/font/fontBankGothic.c assets/font/fontZurichBold.c
         PROPERTIES COMPILE_OPTIONS "-fno-sanitize=all")
 endif()
-if(GE_HEADLESS)
+if(ANDROID)
+    list(REMOVE_ITEM PORT_SRC
+        ${CMAKE_SOURCE_DIR}/port/src/raphnet.c
+        ${CMAKE_SOURCE_DIR}/port/src/headless_stubs.c)
+    list(APPEND PORT_SRC ${CMAKE_SOURCE_DIR}/port/android/android_input.c)
+elseif(GE_HEADLESS)
     list(REMOVE_ITEM PORT_SRC
         ${CMAKE_SOURCE_DIR}/port/src/audio_pc.c
         ${CMAKE_SOURCE_DIR}/port/src/video.c
         ${CMAKE_SOURCE_DIR}/port/src/input_pc.c
         ${CMAKE_SOURCE_DIR}/port/src/raphnet.c)
+    list(FILTER PORT_SRC EXCLUDE REGEX "/port/src/input_[a-z]+\\.c$")   # the files split out of input_pc.c
 else()
     list(REMOVE_ITEM PORT_SRC ${CMAKE_SOURCE_DIR}/port/src/headless_stubs.c)
 endif()
@@ -451,16 +512,14 @@ set_source_files_properties(port/src/ramrom_data.c PROPERTIES
 list(APPEND PORT_SRC src/libultrare/io/vitbl.c)
 
 # ---------------------------------------------------------------------------
-# Video: fast3d interpreter + SDL2/OpenGL. OFF by default until the
+# Video: fast3d interpreter + SDL3/OpenGL. OFF by default until the
 # GE microcode opcode work lands (docs/port/ge-microcode.md); the null
 # renderer in pcsched.c stays the headless default.
 if(ANDROID)
-    # The Android shell is a game app: no null-renderer build is useful.
-    set(GE_VIDEO_DEFAULT ON)
+    option(GE_VIDEO "Build the fast3d renderer (SDL3 + OpenGL)" ON)
 else()
-    set(GE_VIDEO_DEFAULT OFF)
+    option(GE_VIDEO "Build the fast3d renderer (SDL3 + OpenGL)" OFF)
 endif()
-option(GE_VIDEO "Build the fast3d renderer (SDL2 + OpenGL/GLES)" ${GE_VIDEO_DEFAULT})
 
 # Testing convenience: every solo mission, bonus stage and difficulty
 # (incl. 007 mode) selectable regardless of save state. Progression logic
@@ -473,33 +532,19 @@ endif()
 # By default the exe carries none of Rare's data and exits without the user's ROM.
 # -DGE_ROMDATA_FALLBACK=ON keeps compiled-in copies as a no-ROM fallback (see docs/port/romdata.md).
 option(GE_ROMDATA_FALLBACK "Keep compiled-in copies of the ROM-served asset classes (GE_ROMDATA=0 / missing-ROM fallback)" OFF)
+# The compiled-in SEG assets reproduce the N64 file layout only with 4-byte
+# pointers (ASSET_C_FLAGS above), so the fallback is 32-bit-only. GE_32BIT is
+# forced ON above whenever the toolchain itself is 32-bit.
 if(ANDROID AND GE_ROMDATA_FALLBACK)
-    # Honest guard: the fallback lane compiles the same i386 layout-contract
-    # asset TUs that are disabled on Android above. Enabling it here would
-    # produce objects whose offsets load_object_fill_header cannot trust.
-    message(FATAL_ERROR
-        "GE_ROMDATA_FALLBACK=ON is not supported on Android: the compiled-in "
-        "asset layout contract is i386/GCC-only and unverified on arm64/LLVM. "
-        "Build ROM-only (default).")
+    message(FATAL_ERROR "GE_ROMDATA_FALLBACK=ON is forbidden on Android: the APK must never bundle ROM assets")
+endif()
+if(GE_ROMDATA_FALLBACK AND NOT GE_32BIT)
+    message(FATAL_ERROR "GE_ROMDATA_FALLBACK=ON needs a 32-bit build (-DGE_32BIT=ON): the compiled-in asset layout assumes 4-byte pointers")
 endif()
 if(GE_ROMDATA_FALLBACK)
     set_source_files_properties(port/src/segments.c port/src/ramrom_data.c port/src/romdata.c port/src/animdata.c
         PROPERTIES COMPILE_DEFINITIONS GE_ROMDATA_FALLBACK=1)
     list(APPEND ASSET_LOOSE_SRC ${ASSET_LOOSE_FALLBACK_SRC})
-endif()
-
-if(ANDROID)
-    # Reuse the full controller/remapping backend. The Android bridge only
-    # adds a virtual touch pad; it is not a replacement for input_pc.c.
-    list(REMOVE_ITEM PORT_SRC
-        ${CMAKE_SOURCE_DIR}/port/src/raphnet.c)
-    if(EXISTS ${CMAKE_SOURCE_DIR}/port/android/android_input.c)
-        list(APPEND PORT_SRC ${CMAKE_SOURCE_DIR}/port/android/android_input.c)
-    else()
-        message(WARNING
-            "port/android/android_input.c is missing: configure succeeds, the "
-            "Android link will fail until the Android input backend lands.")
-    endif()
 endif()
 
 if(GE_VIDEO)
@@ -508,11 +553,59 @@ if(GE_VIDEO)
     set(FAST3D_SRC
         port/fast3d/gfx_pc.cpp
         port/fast3d/gfx_cc.cpp
+        port/fast3d/gfx_cc_glsl.cpp
         port/fast3d/gfx_opengl.cpp
-        port/fast3d/gfx_sdl2.cpp
+        port/fast3d/gfx_sdl3.cpp
         port/fast3d/glad/glad.c
     )
     add_compile_definitions(GE_VIDEO=1)
+
+    # GE_GPU: the SDL_GPU renderer beside GL ([display] renderer=gpu,
+    # docs/port/sdl-gpu-renderer.md). Shaders are compiled at runtime with
+    # shaderc (GLSL -> SPIR-V) and converted with spirv-cross (SPIR-V -> MSL),
+    # both linked statically. ON by default when both are found for a 64-bit
+    # build: Linux from the distro's packages, MinGW from
+    # scripts/port/build_gpu_mingw.sh (third_party/gpu-mingw/<triple>, or
+    # GE_GPU_MINGW_ROOT). The i386 builds have no such libraries.
+    if(WIN32)
+        if(GE_32BIT)
+            set(GE_GPU_MINGW_TRIPLE i686-w64-mingw32)
+        else()
+            set(GE_GPU_MINGW_TRIPLE x86_64-w64-mingw32)
+        endif()
+        set(GE_GPU_MINGW_ROOT "${CMAKE_SOURCE_DIR}/third_party/gpu-mingw/${GE_GPU_MINGW_TRIPLE}"
+            CACHE PATH "shaderc + spirv-cross built for MinGW (scripts/port/build_gpu_mingw.sh)")
+        # only that folder: the toolchain file confines finds to the MinGW
+        # sysroot, and lifting that alone lets the host's /usr/include win
+        set(GE_GPU_FIND_INC PATHS ${GE_GPU_MINGW_ROOT}/include NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+        set(GE_GPU_FIND_LIB PATHS ${GE_GPU_MINGW_ROOT}/lib NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+    else()
+        set(GE_GPU_FIND_INC)
+        set(GE_GPU_FIND_LIB)
+    endif()
+    find_path(GE_SHADERC_INCLUDE shaderc/shaderc.h ${GE_GPU_FIND_INC})
+    find_library(GE_SHADERC_LIB NAMES libshaderc_combined.a shaderc_combined ${GE_GPU_FIND_LIB})
+    find_path(GE_SPVC_INCLUDE spirv_cross/spirv_cross_c.h ${GE_GPU_FIND_INC})
+    find_library(GE_SPVC_LIB NAMES libspirv-cross-c.a spirv-cross-c ${GE_GPU_FIND_LIB})
+    if(NOT ANDROID AND GE_SHADERC_INCLUDE AND GE_SHADERC_LIB AND GE_SPVC_INCLUDE AND GE_SPVC_LIB AND NOT GE_32BIT)
+        set(GE_GPU_DEFAULT ON)
+    else()
+        set(GE_GPU_DEFAULT OFF)
+    endif()
+    option(GE_GPU "Build the SDL_GPU renderer (needs shaderc and spirv-cross)" ${GE_GPU_DEFAULT})
+    if(GE_GPU)
+        if(NOT (GE_SHADERC_INCLUDE AND GE_SHADERC_LIB AND GE_SPVC_INCLUDE AND GE_SPVC_LIB))
+            message(FATAL_ERROR "GE_GPU=ON needs shaderc (libshaderc-dev) and spirv-cross (libspirv-cross-c-shared-dev; "
+                                "for MinGW, scripts/port/build_gpu_mingw.sh); "
+                                "found shaderc '${GE_SHADERC_LIB}', spirv-cross '${GE_SPVC_LIB}'")
+        endif()
+        list(APPEND FAST3D_SRC port/fast3d/gfx_sdlgpu.cpp port/fast3d/gfx_gpu_shaders.cpp)
+        add_compile_definitions(GE_GPU=1 GE_GPU_MSL=1)
+        message(STATUS "GE_GPU: SDL_GPU renderer on (shaderc ${GE_SHADERC_LIB}, spirv-cross ${GE_SPVC_LIB})")
+    else()
+        message(STATUS "GE_GPU: SDL_GPU renderer off (renderer=gpu falls back to GL); shaderc / spirv-cross "
+                       "for this target not found, or -DGE_GPU=OFF")
+    endif()
 else()
     set(FAST3D_SRC)
     # video.c/input_pc.c/raphnet.c are GE_VIDEO-only; exclude them from the port glob.
@@ -520,23 +613,15 @@ else()
         ${CMAKE_SOURCE_DIR}/port/src/video.c
         ${CMAKE_SOURCE_DIR}/port/src/input_pc.c
         ${CMAKE_SOURCE_DIR}/port/src/raphnet.c)
+    list(FILTER PORT_SRC EXCLUDE REGEX "/port/src/input_[a-z]+\\.c$")   # the files split out of input_pc.c
 endif()
 
-if(ANDROID)
-    # SDLActivity loads libmain.so and calls its exported SDL_main (port/src/
-    # main.c). A shared library, so PIC and no executable PIE flags.
-    add_library(ge SHARED ${GAME_SRC} ${ENGINE_SRC} ${GU_SRC} ${PORT_SRC}
-                ${ASSET_LOOSE_SRC} ${ASSET_OBJS} ${FAST3D_SRC})
-    set_target_properties(ge PROPERTIES
-        OUTPUT_NAME main
-        POSITION_INDEPENDENT_CODE ON
-        C_VISIBILITY_PRESET default
-        CXX_VISIBILITY_PRESET default)
 
-    # include/math.h and include/limits.h shadow libc++'s wrappers because
-    # -Iinclude precedes the NDK's own include dirs. Those two shims now
-    # #include_next for hosted C++ (same pattern as stddef.h/stdlib.h); C keeps
-    # the N64 definitions. No extra C++ include roots are added here.
+if(ANDROID)
+    # SDL3's SDLActivity loads libmain.so and calls exported SDL_main().
+    add_library(ge SHARED ${GAME_SRC} ${ENGINE_SRC} ${GU_SRC} ${PORT_SRC}
+                ${ASSET_LOOSE_SRC} ${FAST3D_SRC})
+    set_target_properties(ge PROPERTIES OUTPUT_NAME main)
 else()
     add_executable(ge ${GAME_SRC} ${ENGINE_SRC} ${GU_SRC} ${PORT_SRC}
                    ${ASSET_LOOSE_SRC} ${ASSET_OBJS} ${FAST3D_SRC})
@@ -566,45 +651,102 @@ add_custom_target(ge_buildinfo
     COMMENT "build stamp"
     VERBATIM)
 add_dependencies(ge ge_buildinfo)
+# GE_BUILD_NAME="CLOSED NETPLAY": a named build - the window title and the
+# legal screen's build line read "<name> Build <YYYYMMDD>" (the day it was
+# built) in place of "<branch> Build <count>-<YYYYMMDD>". Empty = as ever.
+set(GE_BUILD_NAME "1.1.0" CACHE STRING "A named build: shown with the build date in place of the branch and build number; empty = the branch")
+if(GE_BUILD_NAME)
+    set_source_files_properties(${CMAKE_SOURCE_DIR}/port/src/sysstubs.c PROPERTIES COMPILE_DEFINITIONS "GE_BUILD_NAME=\"${GE_BUILD_NAME}\"")
+    message(STATUS "NAMED BUILD: ${GE_BUILD_NAME}")
+endif()
 target_include_directories(ge PRIVATE ${CMAKE_BINARY_DIR}/generated)
+
+# SOFT RESET range table (docs/port/soft-reset.md): the game's .data/.bss/
+# COMMON ranges, from THIS link's map, written next to the exe as ge.snap.
+# Ships with ge.exe; without it (or stale) soft reset says unavailable.
+if(WIN32)
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_custom_command(TARGET ge POST_BUILD
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/scripts/port/gen_softreset_ranges.py
+                    ${CMAKE_BINARY_DIR}/ge.map $<TARGET_FILE:ge> ${CMAKE_SOURCE_DIR}
+                    $<TARGET_FILE_DIR:ge>/ge.snap
+            COMMENT "soft reset range table (ge.snap)"
+            VERBATIM)
+    endif()
+endif()
+
 
 # libm: sinf/cosf/sqrtf (math_sincos.s and gu asm on N64; libm on PC).
 target_link_libraries(ge m)
 
 if(GE_VIDEO)
     if(ANDROID)
-        # SDL2 is built from the pinned checkout (cmake/android-sdl2.cmake):
-        # libSDL2.so beside libmain.so, exactly what SDLActivity's default
-        # getLibraries() loads. Header propagation comes from the target too.
-        target_link_libraries(ge SDL2::SDL2 log)
-        target_include_directories(ge PRIVATE ${GE_SDL2_INCLUDE_DIR})
-        message(STATUS "Android: game -> libmain.so, SDL2 -> ${GE_SDL2_ROOT}/include")
+        target_link_libraries(ge SDL3::SDL3 log)
     elseif(WIN32)
-        # the SDL2 MinGW development package: third_party/ by default, or
-        # SDL2_MINGW_ROOT (the Docker image unpacks it in the home folder)
-        set(SDL2_MINGW_ROOT "" CACHE PATH "SDL2 MinGW package's i686-w64-mingw32 folder (default: third_party/SDL2-2.30.11/i686-w64-mingw32)")
-        if(SDL2_MINGW_ROOT)
-            set(SDL2_ROOT ${SDL2_MINGW_ROOT})
+        # the SDL3 MinGW development package: third_party/ by default, or
+        # SDL3_MINGW_ROOT (the Docker image unpacks it in the home folder).
+        # The package has one subfolder per target; pick it by pointer width.
+        if(GE_32BIT)
+            set(SDL3_MINGW_TRIPLE i686-w64-mingw32)
         else()
-            set(SDL2_ROOT ${CMAKE_SOURCE_DIR}/third_party/SDL2-2.30.11/i686-w64-mingw32)
+            set(SDL3_MINGW_TRIPLE x86_64-w64-mingw32)
         endif()
-        target_include_directories(ge PRIVATE ${SDL2_ROOT}/include ${SDL2_ROOT}/include/SDL2)
-        target_link_libraries(ge ${SDL2_ROOT}/lib/libSDL2.dll.a opengl32 gdi32 imm32 winmm setupapi hid version ole32 oleaut32)
-        # the game needs SDL2.dll beside the exe
+        set(SDL3_MINGW_ROOT "" CACHE PATH "SDL3 MinGW package's target folder (default: third_party/SDL3-3.4.18/<x86_64|i686>-w64-mingw32)")
+        if(SDL3_MINGW_ROOT)
+            set(SDL3_ROOT ${SDL3_MINGW_ROOT})
+        else()
+            set(SDL3_ROOT ${CMAKE_SOURCE_DIR}/third_party/SDL3-3.4.18/${SDL3_MINGW_TRIPLE})
+        endif()
+        # the code includes <SDL3/SDL.h>, so only the package's include/ root
+        target_include_directories(ge PRIVATE ${SDL3_ROOT}/include)
+        # the system libs are what the DLL import library still needs
+        target_link_libraries(ge ${SDL3_ROOT}/lib/libSDL3.dll.a opengl32 gdi32 imm32 winmm setupapi hid version ole32 oleaut32)
+        # the game needs SDL3.dll beside the exe
         add_custom_command(TARGET ge POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SDL2_ROOT}/bin/SDL2.dll $<TARGET_FILE_DIR:ge>)
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SDL3_ROOT}/bin/SDL3.dll $<TARGET_FILE_DIR:ge>)
     else()
-        # 32-bit SDL2: needs libsdl2-dev:i386 (+ libgl-dev:i386), or set
-        # SDL2_LINUX_ROOT to a self-built prefix (e.g. CI's cached, user-writable
-        # install, avoiding a system-wide /usr install).
-        if(SDL2_LINUX_ROOT)
-            target_include_directories(ge PRIVATE ${SDL2_LINUX_ROOT}/include/SDL2)
-            target_link_libraries(ge ${SDL2_LINUX_ROOT}/lib/i386-linux-gnu/libSDL2.so GL dl pthread)
-            set_target_properties(ge PROPERTIES BUILD_RPATH ${SDL2_LINUX_ROOT}/lib/i386-linux-gnu)
+        # SDL3: set SDL3_LINUX_ROOT to a self-built prefix (include/SDL3,
+        # lib/libSDL3.so; CI's cached, user-writable install, avoiding a
+        # system-wide /usr install; Ubuntu 24.04 has no libsdl3-dev). Without
+        # it, the distro's libsdl3-dev (Debian 13, Ubuntu 25.04+) is linked by
+        # name. That also covers GE_32BIT with a multiarch libsdl3-dev:i386:
+        # gcc -m32 searches the i386 libdir itself, where find_package(SDL3)
+        # would not (-m32 is a compile option, so CMake still thinks the
+        # toolchain is 64-bit and SDL3ConfigVersion rejects every 32-bit SDL3).
+        set(SDL3_LINUX_ROOT "" CACHE PATH "self-built SDL3 install prefix matching the pointer width (include/SDL3, lib/libSDL3.so)")
+        if(SDL3_LINUX_ROOT)
+            target_include_directories(ge PRIVATE ${SDL3_LINUX_ROOT}/include)
+            target_link_libraries(ge ${SDL3_LINUX_ROOT}/lib/libSDL3.so GL dl pthread)
+            # the game needs libSDL3.so.0 beside the exe (as SDL3.dll above): the
+            # prefix exists only on the machine that built it (a Docker build's
+            # $HOME). $ORIGIN first, appended so a CMAKE_BUILD_RPATH survives.
+            set_property(TARGET ge APPEND PROPERTY BUILD_RPATH "\$ORIGIN" ${SDL3_LINUX_ROOT}/lib)
+            add_custom_command(TARGET ge POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different ${SDL3_LINUX_ROOT}/lib/libSDL3.so.0 $<TARGET_FILE_DIR:ge>)
         else()
-            target_include_directories(ge PRIVATE /usr/include/SDL2)
-            target_link_libraries(ge SDL2 GL dl pthread)
+            target_link_libraries(ge SDL3 GL dl pthread)
         endif()
+    endif()
+    if(GE_GPU)
+        # Debian/Ubuntu's libshaderc_combined.a leaves glslang and SPIRV-Tools
+        # out: add their static libraries when they sit beside it
+        get_filename_component(GE_SHADERC_DIR ${GE_SHADERC_LIB} DIRECTORY)
+        get_filename_component(GE_SPVC_DIR ${GE_SPVC_LIB} DIRECTORY)
+        set(GE_GPU_LIBS ${GE_SHADERC_LIB})
+        foreach(l glslang MachineIndependent GenericCodeGen OSDependent SPIRV SPIRV-Tools-opt SPIRV-Tools)
+            if(EXISTS ${GE_SHADERC_DIR}/lib${l}.a)
+                list(APPEND GE_GPU_LIBS ${GE_SHADERC_DIR}/lib${l}.a)
+            endif()
+        endforeach()
+        list(APPEND GE_GPU_LIBS ${GE_SPVC_LIB})
+        foreach(l msl glsl hlsl cpp reflect util core)
+            if(EXISTS ${GE_SPVC_DIR}/libspirv-cross-${l}.a)
+                list(APPEND GE_GPU_LIBS ${GE_SPVC_DIR}/libspirv-cross-${l}.a)
+            endif()
+        endforeach()
+        target_include_directories(ge PRIVATE ${GE_SHADERC_INCLUDE} ${GE_SPVC_INCLUDE})
+        target_link_libraries(ge ${GE_GPU_LIBS})
     endif()
     if(NOT ANDROID)
         # the files a release ships beside the game, so a fresh build runs the
@@ -619,9 +761,12 @@ if(GE_VIDEO)
             COMMAND ${CMAKE_COMMAND} -E make_directory $<TARGET_FILE_DIR:ge>/Data
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 ${CMAKE_SOURCE_DIR}/tools/shaders_base.txt $<TARGET_FILE_DIR:ge>/Data/shaders_base.txt)
-    else()
-        message(STATUS
-            "Android: package tools/{gamecontrollerdb,gamecontrollerdefault,"
-            "midas_ini_help,shaders_base}.txt as app assets in the Gradle shell")
     endif()
+endif()
+if(NOT ANDROID)
+    # ProjectMidas.syms: the function map crash reports name stack frames from
+    # (port/src/crash_report.c, docs/port/crash-reports.md); ships beside the exe
+    add_custom_command(TARGET ge POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DIN=$<TARGET_FILE:ge>
+            -DOUT=$<TARGET_FILE_DIR:ge>/ProjectMidas.syms -P ${CMAKE_SOURCE_DIR}/scripts/port/gen_syms.cmake)
 endif()

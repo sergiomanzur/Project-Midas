@@ -404,6 +404,7 @@ static f32 g_ModMpBotPdDistConfigs[][3] = {
 static s32 modMpBotsRuntimeAllowed(void)
 {
     return gamemode == GAMEMODE_MULTI
+        && get_scenario() != SCENARIO_COOP
         && g_ModMpBotCount > 0;
 }
 
@@ -444,7 +445,7 @@ void modMpBotsApplyPortSettings(void)
     s32 difficulty = MODBOT_DIFFICULTY_NORMAL;
     s32 i;
 
-    if (gamemode != GAMEMODE_MULTI)
+    if (gamemode != GAMEMODE_MULTI || get_scenario() == SCENARIO_COOP)
     {
         modMpBotsSetCount(0);
         return;

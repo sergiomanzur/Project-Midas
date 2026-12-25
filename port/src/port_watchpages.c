@@ -12,31 +12,16 @@
  * large decompiled Rare file; options.c only gains a drawer and an input
  * handler.
  */
-#ifndef TARGET_N64
 
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <ultra64.h>
+#include "port_input.h"
+#include "port_options.h"
 #include <bondconstants.h>   /* PLAYER_OPTION_* - the real enum, not a copy */
 
 #include "port_watchpages.h"
-
-/* port_options.c */
-extern s32         portOptFind(const char *key);
-extern const char *portOptLabel(s32 i);
-extern const char *portOptValueText(s32 i);
-extern s32         portOptValueCount(s32 i);
-extern const char *portOptValueTextAt(s32 i, s32 idx);
-extern s32         portOptValueIndex(s32 i);
-extern s32         portOptValueIndexNear(s32 i, s32 dir);
-extern s32         portOptSetIndex(s32 i, s32 idx);
-extern s32         portOptSetValue(s32 i, s32 v);
-extern s32         portOptSetValueQuiet(s32 i, s32 v);
-extern s32         portOptGet(s32 i);
-extern s32         portOptAvailable(s32 i);
-extern void        portOptStep(s32 i, s32 dir);
-extern void        portOptSave(void);
 
 /* ---- row tables ---------------------------------------------------------- */
 
@@ -105,12 +90,15 @@ static const struct PortWatchRowDef sHud[] = {
     { PWROW_OPT,       "always_crosshair", NULL, 0, 0 },
     /* Crosshair colour, where the folder has it. It is a STRING key, so it has its own kind: the
      * folder's named list shared through front.c portXhair*, shown under Always Crosshair. */
-    { PWROW_XHAIR,     NULL, "Crosshair Colour\n", 0, 0 },
+    { PWROW_XHAIR,     NULL, "Crosshair Color\n", 0, 0 },
     { PWROW_OPT,       "mission_timer",    NULL, 0, 0 },
     { PWROW_OPT,       "pause_pillars",    NULL, 0, 0 },
     /* aim lock, stamina sway and steady scope moved to General Settings */
     { PWROW_PLAYEROPT, NULL, NULL, PLAYER_OPTION_RATIO, 0 }, /* lodger: "hud" (romdata.c relabel) */
     { PWROW_OPT,       "health_wide",      NULL, 0, 0 },       /* its split-off twin: the health / armour arcs */
+    { PWROW_OPT,       "hud_scale",        NULL, 0, 0 },       /* the HUD on a 640x480 canvas */
+    { PWROW_OPT,       "show_fps",         NULL, 0, 0 },       /* the folder's HUD row too */
+    { PWROW_OPT,       "armor_hud",        NULL, 0, 0 },       /* the arcs on a body armour pickup */
     { PWROW_BACK,      NULL, "Back\n", 0, 0 },
 };
 /* GENERAL SETTINGS: the folder's General Settings less Rare's four vanilla options, which are
@@ -123,13 +111,36 @@ static const struct PortWatchRowDef sGenSettings[] = {
 };
 static const struct PortWatchRowDef sPortOpts[] = {
     { PWROW_OPT,       "unlock_all",         NULL, 0, 0 },   /* first */
-    { PWROW_OPT,       "fix_shootthrough",   NULL, 0, 0 },
+    { PWROW_OPT,       "setting_help",       NULL, 0, 0 },   /* the folder's help box; never drawn on the watch */
+    { PWROW_SUBSCREEN, NULL, "Tweaks\n", PORTWATCH_TWEAKS, 0 },
+    { PWROW_SUBSCREEN, NULL, "Fixes\n",  PORTWATCH_FIXES,  0 },
+    { PWROW_BACK,      NULL, "Back\n", 0, 0 },
+};
+/* PORT OPTIONS' two sub-pages, as front.c port_sheet_rows_tweaks / _fixes */
+static const struct PortWatchRowDef sTweaks[] = {
+    { PWROW_OPT,       "unlimited_explosions", NULL, 0, 0 },
+    { PWROW_OPT,       "more_bullet_holes",  NULL, 0, 0 },
+    { PWROW_OPT,       "pickup_any_pitch",   NULL, 0, 0 },
+    { PWROW_OPT,       "more_guard_heads",   NULL, 0, 0 },
+    { PWROW_OPT,       "cheat_hints",        NULL, 0, 0 },
+    { PWROW_OPT,       "mp_char_hires",      NULL, 0, 0 },   /* character pictures unfiltered */
+    { PWROW_OPT,       "skip_intro",         NULL, 0, 0 },   /* legal screen -> the folders */
+    { PWROW_OPT,       "difficulty_presets", NULL, 0, 0 },   /* License to Kill / Dark LTK rows */
+    { PWROW_OPT,       "outro_hold",         NULL, 0, 0 },
     { PWROW_OPT,       "distance_fading",    NULL, 0, 0 },
-    { PWROW_OPT,       "true_enemy_rockets", NULL, 0, 0 },
-    { PWROW_OPT,       "unlimited_explosions", NULL, 0, 0 }, /* was folder-only */
-    { PWROW_OPT,       "watch_static",       NULL, 0, 0 },   /* watch static */
-    { PWROW_OPT,       "mouse_auto_aim",     NULL, 0, 0 },   /* the folder's row too */
     { PWROW_OPT,       "high_lod", "High Detail Models\n", 0, 0 },   /* from Graphics */
+    { PWROW_OPT,       "watch_static",       NULL, 0, 0 },   /* watch static */
+    { PWROW_OPT,       "fast_pause",         NULL, 0, 0 },   /* the watch at Rare's top speed */
+    { PWROW_OPT,       "mouse_auto_aim",     NULL, 0, 0 },   /* the folder's row too */
+    { PWROW_OPT,       "random_blood",       NULL, 0, 0 },   /* PR #114: random blood colours (with the Paintball cheat) */
+    { PWROW_BACK,      NULL, "Back\n", 0, 0 },
+};
+static const struct PortWatchRowDef sFixes[] = {
+    { PWROW_OPT,       "fix_shootthrough",   NULL, 0, 0 },
+    { PWROW_OPT,       "true_enemy_rockets", NULL, 0, 0 },
+    { PWROW_OPT,       "fix_xenia_time",     NULL, 0, 0 },
+    { PWROW_OPT,       "fix_cradle_trevelyan", NULL, 0, 0 },
+    { PWROW_OPT,       "fix_body_height",    NULL, 0, 0 },
     { PWROW_BACK,      NULL, "Back\n", 0, 0 },
 };
 
@@ -141,18 +152,26 @@ static const struct PortWatchRowDef sVideo[] = {
     { PWROW_OPT,        "fullscreen", NULL, 0, 0, 1 },  /* display mode 3-way */
     { PWROW_RESOLUTION, NULL,         "Resolution\n", 0, 0 },   /* the window / fullscreen size */
     { PWROW_OPT,        "vsync",      NULL, 0, 0 },
+    { PWROW_OPT,        "gpu_sync",   NULL, 0, 0 },   /* the folder's Renderer page */
     { PWROW_OPT,        "widescreen", NULL, 0, 0 },
+    { PWROW_OPT,        "hd_font",    NULL, 0, 0 },
     /* CLASSIC MODE SITS OVER WHAT IT FORCES: every row below it is one of
      * port_options.c's classic keys, locked while it is on (rowClassicLocked).
      * A row classic mode does not own goes ABOVE it - same rule as the folder. */
     { PWROW_OPT,        "n64_aa",     "Classic Mode\n", 0, 0 },
     { PWROW_OPT,        "hfov_wide",  NULL, 0, 0 },  /* above 3d resolution; not a classic key */
+    { PWROW_OPT,        "weapon_fov", NULL, 0, 0 },  /* beside field of view; not a classic key */
     { PWROW_OPT,        "low_res",    NULL, 0, 0 },  /* 3d resolution: the level render */
     { PWROW_OPT,        "filtering",  NULL, 0, 0 },
     { PWROW_OPT,        "anisotropy", NULL, 0, 0 },
     { PWROW_OPT,        "msaa",       NULL, 0, 0 },
     { PWROW_OPT,        "filter_2d",  NULL, 0, 0 },
     { PWROW_OPT,        "maxfps",     NULL, 0, 0 },
+#ifdef GE_GPU
+    { PWROW_OPT,        "renderer",   NULL, 0, 0, 1 },   /* next start; deferred like fullscreen */
+    { PWROW_OPT,        "hdr",        NULL, 0, 0, 1 },
+    { PWROW_OPT,        "hdr_paper_white", NULL, 0, 0 },
+#endif
     { PWROW_BACK,       NULL, "Back\n", 0, 0 },
 };
 static const struct PortWatchRowDef sAudio[] = {
@@ -161,6 +180,8 @@ static const struct PortWatchRowDef sAudio[] = {
     { PWROW_OPT,       "music_volume", "Music\n", 0, 0 },
     { PWROW_OPT,       "sfx_volume",   "FX\n",    0, 0 },
     { PWROW_OPT,       "stereo_pan",   NULL, 0, 0 },
+    { PWROW_OPT,       "mute_unfocused", NULL, 0, 0 },
+    { PWROW_OPT,       "mp_death_music", NULL, 0, 0 },
     { PWROW_BACK,      NULL, "Back\n", 0, 0 },
 };
 static const struct PortWatchRowDef sGraphics[] = {
@@ -223,14 +244,22 @@ static const struct PortBindDef sBindsPort[] = {
     /* The look rows (at the top) have their own keyboard binds, so binding W to "move forward"
      * does not also bind it to "look up". */
     { "Pause\n",             "start",          "start"          },
+    /* Escape's job as a bind: Return can go here (GitHub #108), the menus' confirm stays START */
+    { "Pause (Escape)\n",    "pause",          "pause"          },
     { "Watch Page Left\n",   "watch_prev",     "watch_prev"     },
     { "Watch Page Right\n",  "watch_next",     "watch_next"     },
+    { "Watch Up\n",          "watch_up",       "watch_up"       },
+    { "Watch Down\n",        "watch_down",     "watch_down"     },
     { "Objectives\n",        "watch_objectives", "watch_objectives" },
     /* the menus' own two, so they can be moved without
      * moving use or the gadget buttons, which confirm and back out as well
      * (joy_port.c portJoyPortUseMenuPressed / portJoyPortBackMenuPressed) */
     { "Menu Accept\n",       "menu_accept",    "menu_accept"    },
     { "Menu Back\n",         "menu_back",      "menu_back"      },
+    { "Gyro Recenter\n",     "gyro_recenter",  "gyro_recenter"  }, /* GYRO AIMING: recalibrate the pad's rest */
+    { "Gyro Hold\n",         "gyro_hold",      "gyro_hold"      }, /* GYRO AIMING Hold mode: the gyro works while this is held */
+    { "Screenshot\n",        "screenshot",     "screenshot"     }, /* the main window to Data/Screenshots (F12) */
+    { "Chat\n",              "chat",           "chat"           }, /* online text chat (T; netchat.c) */
     /* No N64 rows here: a, b and l are only on the N64 list, so each list shows just what its own
      * mode is about. The binds themselves are untouched. */
 };
@@ -265,12 +294,6 @@ extern s32         portXhairCount(void);
 extern const char *portXhairName(s32 i);
 extern s32         portXhairIndex(void);
 extern void        portXhairApply(s32 i);
-/* input_pc.c - the device picker's world */
-extern s32         portInputDeviceCount(void);
-extern const char *portInputDeviceLabel(s32 dev);
-extern s32         portInputDeviceIsRaphnet(s32 dev);
-extern s32         portInputDeviceBindText(s32 dev, const char *name, char *buf, s32 len);
-extern s32         portInputDeviceIniKey(s32 dev, const char *name, char *buf, s32 len);
 /* video.c - the keyboard's */
 extern s32         portVideoIniGetKey(const char *key, char *buf, s32 n);
 /* video.c - the window / fullscreen resolution list */
@@ -280,12 +303,6 @@ extern void        portVideoBindCaptureBegin(void);
 extern void        portVideoBindCaptureCancel(void);
 extern s32         portVideoBindCaptureTake(char *out, s32 len);
 
-/* rebinding a pad, in game (input_pc.c) */
-extern s32         portInputPadCaptureBegin(s32 dev);
-extern s32         portInputPadCaptureTick(void);
-extern s32         portInputPadCaptureTake(char *out, s32 len);
-extern void        portInputPadCaptureCancel(void);
-extern s32         portInputPadBindSet(s32 dev, const char *name, const char *token);
 extern s32         portVideoResCount(void);
 extern s32         portVideoResGet(s32 i, s32 *w, s32 *h);
 extern s32         portVideoResCurrent(void);
@@ -303,22 +320,17 @@ static s32 sDevice;
  * choice: binding the N64 list on a pad the port drives directly would offer
  * controls that belong to a control style that is not running.
  *
- * The hardware sniff (portInputDeviceIsN64) only picks the starting position;
+ * The hardware sniff only picks the starting position;
  * every device can move the row. A pad keeps its answer in padN_inputmode
  * (input_pc.c) so it persists and so bondview2's drive block reads the same
  * bit, while device 0 (mouse and keyboard) has no pad slot and keeps its answer
  * here. */
 #define BINDMODE_MAX_DEVICES 8
-extern s32  portInputDeviceIsN64(s32 dev);
-extern s32  portInputDeviceModeIsN64(s32 dev);
-extern void portInputDeviceModeSet(s32 dev, s32 isN64);
 
 /* Device-parameterised because the frontend's Options > CONTROL page shares these tables, this
  * mode and the capture underneath. The watch passes its own sDevice; nothing else reads it. */
 s32 portBindModeIsN64(s32 dev)
 {
-    extern s32 portInputPadIsN64(s32 slot);
-
     if (dev < 0 || dev >= BINDMODE_MAX_DEVICES)
     {
         return 0;
@@ -495,6 +507,7 @@ static const struct PortWatchRowDef sControllerPad[] = {
     /* pad1_swap_sticks removed from the menus as unneeded; ini-only */
     { PWROW_OPT, "deadzone",            NULL, 0, 0 },
     { PWROW_OPT, "deadzone_look",       NULL, 0, 0 },
+    { PWROW_OPT, "deadzone_outer",      NULL, 0, 0 },
     { PWROW_OPT, "trigger_threshold",   NULL, 0, 0 },
     { PWROW_OPT, "stick_scale",         NULL, 0, 0 },
     { PWROW_OPT, "rumble",              NULL, 0, 0 },
@@ -508,6 +521,26 @@ static const struct PortWatchRowDef sControllerMoreN64[] = {
     { PWROW_OPT, "pad1_lr_classic",     "Hold L+R = Classic Mode\n", 0, 0 }, /* classic mode shortcut */
 };
 
+/* PAD EXTRAS (input_pc.c): each row only for a pad that has the feature
+ * (portInputDeviceFeature), so a plain pad's page does not grow */
+static const struct PortWatchRowDef sControllerExtras[] = {
+    { PWROW_OPT, "pad1_rumble_strength",   NULL, 0, 0 },
+    { PWROW_OPT, "pad1_led",               NULL, 0, 0 },
+    { PWROW_OPT, "pad1_led_color",         NULL, 0, 0 },
+    { PWROW_OPT, "pad1_trigger_rumble",    NULL, 0, 0 },
+    { PWROW_OPT, "pad1_adaptive_triggers", NULL, 0, 0 },
+    { PWROW_OPT, "pad1_adaptive_strength", NULL, 0, 0 },
+    { PWROW_OPT, "pad1_touchpad",          NULL, 0, 0 },
+    { PWROW_OPT, "pad1_touch_sens",        NULL, 0, 0 },
+    /* GYRO (the folder's Gyro Aiming page): a pad with a gyro only */
+    { PWROW_OPT, "pad1_gyro",              NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_sens_x",       NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_sens_y",       NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_invert_y",     NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_space",        NULL, 0, 0 },
+    { PWROW_OPT, "pad1_gyro_deadzone",     NULL, 0, 0 },
+};
+
 static const struct PortWatchRowDef sControllerMoreMouse[] = {
     { PWROW_OPT, "mouse",            NULL, 0, 0 },
     /* mouse_mode retired: direct is the mouse, and the smoothed rate path was softer and laggier */
@@ -515,12 +548,20 @@ static const struct PortWatchRowDef sControllerMoreMouse[] = {
     { PWROW_OPT, "mouse_sens_x",     NULL, 0, 0 },
     { PWROW_OPT, "mouse_sens_y",     NULL, 0, 0 },
     { PWROW_OPT, "mouse_sens_aim",   NULL, 0, 0 },
+    { PWROW_OPT, "mouse_accel",      NULL, 0, 0 },
     { PWROW_OPT, "p1_hybrid",        NULL, 0, 0 },
+    /* aim inversion: the face's own Look Up/Down row, so both edit one value */
+    { PWROW_PLAYEROPT, NULL, NULL, PLAYER_OPTION_LOOK, 0 },
 };
 
 static const struct PortWatchRowDef sCtlGeneral[] = {
     { PWROW_OPT,  "detonate_use_reload", NULL, 0, 0 },
+    { PWROW_OPT,  "mine_switch_on_trigger", NULL, 0, 0 },
     { PWROW_OPT,  "shoot_next_prev",     NULL, 0, 0 },
+    { PWROW_OPT,  "no_aim_crouch",       NULL, 0, 0 },
+    { PWROW_OPT,  "cutscene_actions",    NULL, 0, 0 },
+    { PWROW_OPT,  "background_input",    NULL, 0, 0 },
+    { PWROW_OPT,  "hidapi_steam",        NULL, 0, 0 },
     { PWROW_BACK, NULL, "Back\n", 0, 0 },
 };
 
@@ -554,6 +595,16 @@ static void dynPush(s32 kind, const char *key, const char *label, s32 arg)
     sDynCount++;
 }
 
+/* one row of a static table onto the page being built; a full page drops it */
+static void dynAppend(const struct PortWatchRowDef *row)
+{
+    if (sDynCount < PORTWATCH_DYN_MAX)
+    {
+        sDyn[sDynCount] = *row;
+        sDynCount++;
+    }
+}
+
 static void dynBuild(s32 page)
 {
     s32 i;
@@ -567,6 +618,7 @@ static void dynBuild(s32 page)
     sDynDevice = sDevice;
     sDynShape = shape;
     sDynCount = 0;
+
 
     if (page == PORTWATCH_CONTROLLER)
     {
@@ -635,16 +687,14 @@ static void dynBuild(s32 page)
         {
             if (sCtlGeneral[i].kind != PWROW_BACK)
             {
-                sDyn[sDynCount] = sCtlGeneral[i];
-                sDynCount++;
+                dynAppend(&sCtlGeneral[i]);
             }
         }
         if (portInputDeviceIsRaphnet(sDevice))
         {
             for (i = 0; i < (s32)(sizeof(sControllerMoreN64) / sizeof(sControllerMoreN64[0])); i++)
             {
-                sDyn[sDynCount] = sControllerMoreN64[i];
-                sDynCount++;
+                dynAppend(&sControllerMoreN64[i]);
             }
         }
         dynPush(PWROW_BACK, NULL, "Back\n", 0);
@@ -656,23 +706,31 @@ static void dynBuild(s32 page)
     {
         for (i = 0; i < (s32)(sizeof(sControllerMoreMouse) / sizeof(sControllerMoreMouse[0])); i++)
         {
-            sDyn[sDynCount] = sControllerMoreMouse[i];
-            sDynCount++;
+            dynAppend(&sControllerMoreMouse[i]);
         }
     }
     else
     {
+        if (strcmp(portInputDeviceBatteryText(sDevice), "\n") != 0)
+        {   /* the pad's power on a line of its own (rowLabelShared reads it live) */
+            dynPush(PWROW_HINT, NULL, NULL, 1);
+        }
         for (i = 0; i < (s32)(sizeof(sControllerPad) / sizeof(sControllerPad[0])); i++)
         {
-            sDyn[sDynCount] = sControllerPad[i];
-            sDynCount++;
+            dynAppend(&sControllerPad[i]);
+        }
+        for (i = 0; i < (s32)(sizeof(sControllerExtras) / sizeof(sControllerExtras[0])); i++)
+        {
+            if (portInputDeviceFeature(sDevice, sControllerExtras[i].key + 5))   /* + 5: past "pad1_" */
+            {
+                dynAppend(&sControllerExtras[i]);
+            }
         }
         if (bindModeIsN64())
         {
             for (i = 0; i < (s32)(sizeof(sControllerMoreN64) / sizeof(sControllerMoreN64[0])); i++)
             {
-                sDyn[sDynCount] = sControllerMoreN64[i];
-                sDynCount++;
+                dynAppend(&sControllerMoreN64[i]);
             }
         }
     }
@@ -696,6 +754,8 @@ static const struct PortWatchPageDef {
     [PORTWATCH_GENSETTINGS] = PWPAGE(sGenSettings),
     [PORTWATCH_HUD]         = PWPAGE(sHud),
     [PORTWATCH_PORTOPTS]    = PWPAGE(sPortOpts),
+    [PORTWATCH_TWEAKS]      = PWPAGE(sTweaks),
+    [PORTWATCH_FIXES]       = PWPAGE(sFixes),
     [PORTWATCH_VIDEO]       = PWPAGE(sVideo),
     [PORTWATCH_AUDIO]       = PWPAGE(sAudio),
     [PORTWATCH_GRAPHICS]    = PWPAGE(sGraphics),
@@ -861,6 +921,7 @@ s32 portWatchRowPlayerOption(s32 page, s32 row)
 s32 portWatchRowSubPage(s32 page, s32 row)
 {
     const struct PortWatchRowDef *d = rowDef(page, row);
+
     return (d != NULL && d->kind == PWROW_SUBSCREEN) ? d->arg : PORTWATCH_GENERAL;
 }
 
@@ -910,8 +971,8 @@ static const char *rowLabelShared(s32 page, s32 row)
         return d->label;
     }
     if (d->kind == PWROW_HINT)
-    {   /* the line under Input: the device's name */
-        return portWatchDeviceText();
+    {   /* the line under Input: the device's name; arg 1 = the pad's power */
+        return (d->arg == 1) ? portInputDeviceBatteryText(sDevice) : portWatchDeviceText();
     }
     if (d->kind == PWROW_ACTION)
     {
@@ -928,10 +989,9 @@ static const char *rowLabelShared(s32 page, s32 row)
 /* Classic mode on the watch. port_options.c owns the list
  * of rows it forces; the folder's VIDEO sheet pends them for APPLY CHANGES,
  * but the watch has no apply row, so the switch acts at once. */
-extern s32  portClassicOwns(const char *key);
-extern void portClassicSetLive(s32 on);
 
-/** 1 = classic mode is on and owns this row: drawn dim, takes no input. */
+/** 1 = classic mode is on and owns this row: drawn dim, takes no input. Also
+ *  a host rule while this machine plays a host's (netfront.c, proto 72). */
 s32 portWatchRowLocked(s32 page, s32 row)
 {
     const struct PortWatchRowDef *d = rowDef(page, row);
@@ -971,9 +1031,6 @@ static void rowClassicSync(const struct PortWatchRowDef *d, s32 opt, s32 was)
  */
 void portWatchPageEntered(s32 page)
 {
-    extern s32         portClassicCount(void);
-    extern const char *portClassicKey(s32 i);
-    extern s32         portClassicVal(s32 i);
     /* video.c; absent headless, as in portClassicSetLive */
     extern s32  portVideoClassicSavedGet(s32 *v) __attribute__((weak));
     extern void portVideoClassicSavedSet(const s32 *v) __attribute__((weak));
@@ -1000,7 +1057,6 @@ void portWatchPageEntered(s32 page)
     }
     for (i = 0; i < portClassicCount(); i++)
     {
-        extern s32 portClassicPartOn(s32 i);   /* port_options.c: the CLASSIC sheet's rows */
         const s32 opt = portOptFind(portClassicKey(i));
 
         if (opt >= 0 && portClassicPartOn(i) && portOptAvailable(opt) && portOptGet(opt) != portClassicVal(i))
@@ -1047,6 +1103,9 @@ s32 portWatchParentPage(s32 page)
         case PORTWATCH_HUD:
         case PORTWATCH_PORTOPTS:
             return PORTWATCH_GAMEPLAY;
+        case PORTWATCH_TWEAKS:
+        case PORTWATCH_FIXES:
+            return PORTWATCH_PORTOPTS;
         case PORTWATCH_VIDEO:
         case PORTWATCH_AUDIO:
         case PORTWATCH_GRAPHICS:
@@ -1115,10 +1174,6 @@ static const char *const sPresetText[] = { "Custom\n", "Nintendo 64\n", "Modern\
 
 /* PWROW_LAYOUT: the selected pad's bind config, the folder's "Bind Config"
  * row (front.c SHROW_LAYOUT). Every layout is offered, as there. */
-extern s32 portInputLayoutCount(void);
-extern const char *portInputLayoutName(s32 i);
-extern s32 portInputLayoutApply(s32 dev, s32 i);
-extern const char *portInputLayoutShown(s32 dev);
 
 static s32 layoutIndex(void)
 {
@@ -1199,6 +1254,7 @@ static const char *rowValueTextAtShared(s32 page, s32 row, s32 idx)
     const struct PortWatchRowDef *d = rowDef(page, row);
     s32 opt;
 
+
     if (d != NULL && d->kind == PWROW_RESOLUTION)
     {
         static char text[24];
@@ -1233,6 +1289,7 @@ static s32 rowLiveIndex(s32 page, s32 row)
     const struct PortWatchRowDef *d = rowDef(page, row);
     s32 opt;
     s32 idx;
+
 
     if (d != NULL && d->kind == PWROW_RESOLUTION)
     {
@@ -1287,7 +1344,6 @@ static const char *rowValueTextShared(s32 page, s32 row)
     }
     if (d->kind == PWROW_DEVICE)
     {
-        extern s32 portInputAssignActive(void); /* input_pc.c */
 
         if (portInputAssignActive())
         {   /* armed (options.c portWatchAssignBegin). Shorter than the
@@ -1734,7 +1790,6 @@ void portBindResetDefaults(s32 dev)
 {
     extern void portBindCaptureCancel(void);         /* below */
     extern void portVideoBindsResetDefaults(void);   /* video.c */
-    extern s32 portInputPadResetDefaults(s32 dev);   /* input_pc.c */
 
     portBindCaptureCancel();
     portWatchBindCaptureCancel();
@@ -1836,8 +1891,6 @@ s32 portBindCaptureTick(void)
     }
     if (sSheetCapDev != 0)
     {
-        extern s32 portInputPadCaptureHoldLong(void);
-
         if (portInputPadCaptureHoldLong())
         {   /* the button that armed the row, held two seconds = UNBIND (the pad is blanked
              * while armed, so only the capture engine can see a hold) */
@@ -1966,7 +2019,6 @@ s32 portWatchBindCaptureTick(void)
     }
     if (sBindCapDev != 0)
     {   /* a pad: input_pc.c is watching the device this arm named */
-        extern s32 portInputPadCaptureHoldLong(void);
         char token[16];
 
         if (portInputPadCaptureHoldLong())
@@ -2165,11 +2217,6 @@ s32 portWatchDropIndex(void)
 s32 portWatchDropScroll(void)
 {
     return sDropScroll;
-}
-
-s32 portWatchDropOpenOn(s32 page, s32 row)
-{
-    return (sDropPage == page && sDropRow == row);
 }
 
 /** Start closing. The row stays alive until the animation has run back. */
@@ -2708,4 +2755,3 @@ const char *portWatchRowValueText(s32 page, s32 row)
     return (portWatchRowKind(page, row) == PWROW_BIND) ? t : pwWatchCase(t);
 }
 
-#endif /* TARGET_N64 */

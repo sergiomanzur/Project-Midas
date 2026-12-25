@@ -30,7 +30,7 @@ class AndroidRootTests(unittest.TestCase):
             '#define __ANDROID__ 1\n'
             'static char sPortRootDir[1024];\n'
             'static const char *storage;\n'
-            'const char *SDL_AndroidGetInternalStoragePath(void) { return storage; }\n'
+            'const char *SDL_GetAndroidInternalStoragePath(void) { return storage; }\n'
             '#define portConLogf(...) ((void) 0)\n'
             + source[start:end]
             + '\nint main(int argc, char **argv) {\n'
@@ -49,7 +49,8 @@ class AndroidRootTests(unittest.TestCase):
         cls.tmp.cleanup()
 
     def run_root(self, *args):
-        return subprocess.run([str(self.binary), *args], capture_output=True, text=True)
+        enc = "mbcs" if os.name == "nt" else "utf-8"
+        return subprocess.run([str(self.binary), *args], capture_output=True, text=True, encoding=enc)
 
     def test_private_storage_not_app_process_directory(self):
         result = self.run_root("/data/user/0/org.midas.android/files")

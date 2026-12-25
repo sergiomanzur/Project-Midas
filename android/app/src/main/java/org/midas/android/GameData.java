@@ -33,7 +33,6 @@ final class GameData {
             new SupportFile("midas_ini_help.txt", "midas_ini_help.txt"),
             new SupportFile("shaders_base.txt", "Data/shaders_base.txt"),
             new SupportFile("Data_README.txt", "Data/README"),
-            new SupportFile("Mods_README.txt", "Mods/README"),
             new SupportFile("LICENSE.txt", "LICENSE.txt"),
             new SupportFile("THIRD_PARTY_NOTICES.txt", "THIRD_PARTY_NOTICES.txt")
     };

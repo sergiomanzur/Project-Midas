@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- SDL3 3.4.18's SDLControllerManager.java guards penDevice.isExternal()
+         at runtime without @TargetApi(29). Keep NewApi active for org.midas.android. -->
+    <issue id="NewApi">
+        <ignore regexp=".*third_party[/\\]SDL3[/\\].*SDLControllerManager\.java" />
+    </issue>
+</lint>

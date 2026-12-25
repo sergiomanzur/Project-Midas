@@ -16,98 +16,34 @@ struct bondstruct_unk_op07_related {
     s32 unk0C;
 };
 
+#include <stddef.h>
+/* PORT: the N64 slot is a Model-sized stand-in walked by index, so on PC it
+ * must stride like a Model; the unkXX names are Model.rwdatalen, obj, datas */
 struct AnimModelSlot {
     s16 unk00;
     s16 unk02;
-    s32 unk04;
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    /* The slots are cast to Model*; on a 64-bit host Model's pointer fields
-     * are 8 bytes, so the slot fields that mirror them (unk08 = obj,
-     * unk0c = render_pos, unk10 = datas) must move to Model's offsets. */
-    s32 unk06;
-    void *unk08;   /* Model.obj        @0x10 */
-    void *unk0c;   /* Model.render_pos @0x18 */
-    void *unk10;   /* Model.datas      @0x20 */
-#else
-    s32 unk08;
-    s32 unk0c;
-    void *unk10;
-#endif
-    s32 unk14;
-    s32 unk18;
-    s32 unk1c;
-    s32 unk20;
-    s32 unk24;
-    s32 unk28;
-    s32 unk2c;
-    s32 unk30;
-    s32 unk34;
-    s32 unk38;
-    s32 unk3c;
-    s32 unk40;
-    s32 unk44;
-    s32 unk48;
-    s32 unk4c;
-    s32 unk50;
-    s32 unk54;
-    s32 unk58;
-    s32 unk5c;
-    s32 unk60;
-    s32 unk64;
-    s32 unk68;
-    s32 unk6c;
-    s32 unk70;
-    s32 unk74;
-    s32 unk78;
-    s32 unk7c;
-    s32 unk80;
-    s32 unk84;
-    s32 unk88;
-    s32 unk8c;
-    s32 unk90;
-    s32 unk94;
-    s32 unk98;
-    s32 unk9c;
-    s32 unka0;
-    s32 unka4;
-    s32 unka8;
-    s32 unkac;
-    s32 unkb0;
-    s32 unkb4;
-    s32 unkb8;
-
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    /* A slot is a Model in disguise; make sure the Model fields never write
-     * past the slot. */
-    u8  _tail[sizeof(Model)];
-#endif
-
-    // is this struct size 0xbc or 0xc0 ?
-    //s32 unkbc;
+    struct ChrRecord *chr;
+    ModelFileHeader *unk08;
+    RenderPosView *render_pos;
+    union ModelRwData **unk10;
+    u8 rest[sizeof(Model) - offsetof(Model, scale)];
 };
+_Static_assert(sizeof(struct AnimModelSlot) == sizeof(Model), "AnimModelSlot must stride like a Model");
 
+/* PORT: the N64 slot is the first 0x20 bytes of a Model (everything before
+ * anim), walked by index, so on PC it must stride like that prefix */
 struct ModelSlot {
     s16 unk00;
-    s16 unk02;
-    s32 unk04;
-#if UINTPTR_MAX > 0xFFFFFFFFu
-    s32 unk06;     /* pad: keep unk08 over Model.obj */
-    void *unk08;   /* Model.obj        @0x10 */
-    void *unk0c;   /* Model.render_pos @0x18 */
-    void *unk10;   /* Model.datas      @0x20 */
-    s32 unk14;
-    s32 unk18;
-    s32 unk1c;
-    u8  _tail[sizeof(Model)];
-#else
-    s32 unk08;
-    s32 unk0c;
-    void *unk10;
-    s32 unk14;
-    s32 unk18;
-    s32 unk1c;
-#endif
+    s16 unk02;                  /* Model.rwdatalen */
+    struct ChrRecord *chr;
+    ModelFileHeader *unk08;     /* Model.obj */
+    RenderPosView *render_pos;
+    union ModelRwData **unk10;  /* Model.datas */
+    f32 scale;
+    struct Model *attachedto;
+    ModelNode *attachedto_objinst;
 };
+_Static_assert(sizeof(struct ModelSlot) == offsetof(Model, anim), "ModelSlot must be the Model prefix before anim");
 
 extern struct AnimModelSlot *g_AnimModelSlots;
 extern struct ModelSlot *g_ModelSlots;

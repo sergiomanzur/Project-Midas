@@ -1,16 +1,17 @@
 /**
- * Android touch overlay's native side.
+ * Android touch overlay's native side (SDL3).
  *
  * Java publishes six axes and fifteen buttons as atomics.  This file owns the
- * single SDL virtual game controller they drive: attach/detach and every
- * SDL_JoystickSetVirtual* call happen from portAndroidInputPump(), which
+ * single SDL3 virtual gamepad they drive: attach/detach and every
+ * SDL_SetJoystickVirtual* call happen from portAndroidInputPump(), which
  * input_pc.c runs on the game thread before the pad merge.  No SDL call is
  * made from the Android UI thread.
  *
- * The virtual pad has SDL's standard controller type, so SDL builds its
- * gamecontroller mapping automatically (button indices below follow the order
- * in SDL_virtualjoystick.c).  That lets the existing layout, deadzone, stick
- * mode, twin-stick and rebinding code treat touch exactly like a real pad.
+ * The virtual pad has SDL_JOYSTICK_TYPE_GAMEPAD, so SDL3 synthesises a
+ * standard gamepad mapping automatically (button/axis indices below follow
+ * SDL_GAMEPAD_BUTTON_* / SDL_GAMEPAD_AXIS_* bit order).  That lets the
+ * existing layout, deadzone, stick mode, twin-stick and rebinding code treat
+ * touch exactly like a real pad.
  *
  * Build note: port/src/input_pc.c must stay in the Android target.  Physical
  * Retroid/Bluetooth/USB pads are still owned by that backend; this file only
@@ -18,7 +19,7 @@
  */
 #include <jni.h>
 #include <ultra64.h>
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #include "input_android.h"
 #include "port_console.h"
@@ -51,8 +52,7 @@ unsigned int g_PortRaphnetPolls = 0;
 #define AINPUT_BUTTON_DPAD_RIGHT  14
 #define AINPUT_BUTTON_COUNT       15
 
-/* UI thread -> game thread.  GCC/Clang atomics are used instead of stdatomic
- * so the file stays C99-clean for the NDK toolchain. */
+/* UI thread -> game thread.  GCC/Clang atomics keep this C11/NDK-clean. */
 static volatile int s_WantActive;
 static volatile int s_Axis[AINPUT_AXIS_COUNT] = {
     0, 0, 0, 0, -32768, -32768
@@ -61,23 +61,12 @@ static volatile unsigned int s_Buttons;
 
 /* Game-thread only. */
 static SDL_Joystick *s_Joy;
-static SDL_GameController *s_Ctrl;
-static SDL_JoystickID s_Instance = -1;
-static int s_DeviceIndex = -1;
+static SDL_Gamepad *s_Ctrl;
+static SDL_JoystickID s_Instance; /* 0 = detached (SDL3 invalid ID is 0) */
 static int s_Shutdown;
-static Uint32 s_AttachRetryAt;
+static Uint64 s_AttachRetryAt;
 static Sint16 s_ShadowAxis[AINPUT_AXIS_COUNT];
 static unsigned int s_ShadowButtons;
-
-static int inputVirtualIndex(void)
-{
-    int i;
-    if (s_Instance < 0) return s_DeviceIndex;
-    for (i = 0; i < SDL_NumJoysticks(); i++) {
-        if (SDL_JoystickGetDeviceInstanceID(i) == s_Instance) return i;
-    }
-    return -1;
-}
 
 static int inputActive(void)
 {
@@ -91,130 +80,115 @@ static void inputSetNeutral(void)
     for (i = 0; i < AINPUT_AXIS_COUNT; i++)
     {
         s_ShadowAxis[i] = (Sint16) ((i >= AINPUT_AXIS_TRIGGER_LEFT) ? -32768 : 0);
-        SDL_JoystickSetVirtualAxis(s_Joy, i, s_ShadowAxis[i]);
+        SDL_SetJoystickVirtualAxis(s_Joy, i, s_ShadowAxis[i]);
     }
     for (i = 0; i < AINPUT_BUTTON_COUNT; i++)
     {
-        SDL_JoystickSetVirtualButton(s_Joy, i, 0);
+        SDL_SetJoystickVirtualButton(s_Joy, i, false);
     }
     s_ShadowButtons = 0;
 }
 
 static int inputAttach(void)
 {
-#if SDL_VERSION_ATLEAST(2, 24, 0)
     SDL_VirtualJoystickDesc desc;
-    SDL_zero(desc);
+    SDL_INIT_INTERFACE(&desc);
 
-    desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
-    desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+    desc.type = SDL_JOYSTICK_TYPE_GAMEPAD;
     desc.naxes = AINPUT_AXIS_COUNT;
     desc.nbuttons = AINPUT_BUTTON_COUNT;
     desc.nhats = 0;
     desc.vendor_id = 0x1209;
     desc.product_id = 0x4d54;
     desc.name = "Midas Touch";
-    /* SDL assigns button/axis indices by walking the mask in its own order;
-     * AINPUT_BUTTON_* above is that order. */
-    desc.button_mask = (1u << SDL_CONTROLLER_BUTTON_A)
-                     | (1u << SDL_CONTROLLER_BUTTON_B)
-                     | (1u << SDL_CONTROLLER_BUTTON_X)
-                     | (1u << SDL_CONTROLLER_BUTTON_Y)
-                     | (1u << SDL_CONTROLLER_BUTTON_BACK)
-                     | (1u << SDL_CONTROLLER_BUTTON_GUIDE)
-                     | (1u << SDL_CONTROLLER_BUTTON_START)
-                     | (1u << SDL_CONTROLLER_BUTTON_LEFTSTICK)
-                     | (1u << SDL_CONTROLLER_BUTTON_RIGHTSTICK)
-                     | (1u << SDL_CONTROLLER_BUTTON_LEFTSHOULDER)
-                     | (1u << SDL_CONTROLLER_BUTTON_RIGHTSHOULDER)
-                     | (1u << SDL_CONTROLLER_BUTTON_DPAD_UP)
-                     | (1u << SDL_CONTROLLER_BUTTON_DPAD_DOWN)
-                     | (1u << SDL_CONTROLLER_BUTTON_DPAD_LEFT)
-                     | (1u << SDL_CONTROLLER_BUTTON_DPAD_RIGHT);
-    desc.axis_mask = (1u << SDL_CONTROLLER_AXIS_LEFTX)
-                   | (1u << SDL_CONTROLLER_AXIS_LEFTY)
-                   | (1u << SDL_CONTROLLER_AXIS_RIGHTX)
-                   | (1u << SDL_CONTROLLER_AXIS_RIGHTY)
-                   | (1u << SDL_CONTROLLER_AXIS_TRIGGERLEFT)
-                   | (1u << SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
+    /* SDL3 assigns virtual button/axis indices in ascending mask bit order;
+     * AINPUT_BUTTON_* and AINPUT_AXIS_* above match that order exactly. */
+    desc.button_mask = (1u << SDL_GAMEPAD_BUTTON_SOUTH)
+                     | (1u << SDL_GAMEPAD_BUTTON_EAST)
+                     | (1u << SDL_GAMEPAD_BUTTON_WEST)
+                     | (1u << SDL_GAMEPAD_BUTTON_NORTH)
+                     | (1u << SDL_GAMEPAD_BUTTON_BACK)
+                     | (1u << SDL_GAMEPAD_BUTTON_GUIDE)
+                     | (1u << SDL_GAMEPAD_BUTTON_START)
+                     | (1u << SDL_GAMEPAD_BUTTON_LEFT_STICK)
+                     | (1u << SDL_GAMEPAD_BUTTON_RIGHT_STICK)
+                     | (1u << SDL_GAMEPAD_BUTTON_LEFT_SHOULDER)
+                     | (1u << SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER)
+                     | (1u << SDL_GAMEPAD_BUTTON_DPAD_UP)
+                     | (1u << SDL_GAMEPAD_BUTTON_DPAD_DOWN)
+                     | (1u << SDL_GAMEPAD_BUTTON_DPAD_LEFT)
+                     | (1u << SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
+    desc.axis_mask = (1u << SDL_GAMEPAD_AXIS_LEFTX)
+                   | (1u << SDL_GAMEPAD_AXIS_LEFTY)
+                   | (1u << SDL_GAMEPAD_AXIS_RIGHTX)
+                   | (1u << SDL_GAMEPAD_AXIS_RIGHTY)
+                   | (1u << SDL_GAMEPAD_AXIS_LEFT_TRIGGER)
+                   | (1u << SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
 
-    s_DeviceIndex = SDL_JoystickAttachVirtualEx(&desc);
-    if (s_DeviceIndex < 0)
+    s_Instance = SDL_AttachVirtualJoystick(&desc);
+    if (s_Instance == 0)
     {
         portConLogf("ge: input: touch virtual controller attach failed: %s\n",
                 SDL_GetError());
         return 0;
     }
-    /* The descriptor's controller type makes SDL synthesise the mapping. */
-    s_Ctrl = SDL_GameControllerOpen(s_DeviceIndex);
+    s_Ctrl = SDL_OpenGamepad(s_Instance);
     if (s_Ctrl == NULL)
     {
         portConLogf("ge: input: touch virtual controller open failed: %s\n",
                 SDL_GetError());
-        SDL_JoystickDetachVirtual(s_DeviceIndex);
-        s_DeviceIndex = -1;
+        SDL_DetachVirtualJoystick(s_Instance);
+        s_Instance = 0;
         return 0;
     }
-    /* Open our own joystick LAST: SDL's virtual driver pushes state to the most
-     * recently opened handle, and this is the one the supplemental merge watches. */
-    s_Joy = SDL_JoystickOpen(s_DeviceIndex);
+    s_Joy = SDL_OpenJoystick(s_Instance);
     if (s_Joy == NULL)
     {
         portConLogf("ge: input: touch virtual joystick open failed: %s\n",
                 SDL_GetError());
-        SDL_GameControllerClose(s_Ctrl);
+        SDL_CloseGamepad(s_Ctrl);
         s_Ctrl = NULL;
-        SDL_JoystickDetachVirtual(s_DeviceIndex);
-        s_DeviceIndex = -1;
+        SDL_DetachVirtualJoystick(s_Instance);
+        s_Instance = 0;
         return 0;
     }
-    s_Instance = SDL_JoystickInstanceID(s_Joy);
     inputSetNeutral();
-    SDL_JoystickUpdate();
-    portConLogf("ge: input: touch virtual controller attached (%s)\n",
-            SDL_GameControllerName(s_Ctrl) ? SDL_GameControllerName(s_Ctrl) : "Midas Touch");
+    SDL_UpdateJoysticks();
+    portConLogf("ge: input: touch virtual controller attached (%s, id=%u)\n",
+            SDL_GetGamepadName(s_Ctrl) ? SDL_GetGamepadName(s_Ctrl) : "Midas Touch",
+            (unsigned) s_Instance);
     /* Let input_pc.c put it in a player slot (or keep it supplemental when a
      * physical pad already owns player 1). */
     portAndroidInputDevicesChanged();
-    SDL_JoystickUpdate();   /* the newly opened slot handle gets the neutral state */
+    SDL_UpdateJoysticks();
     return 1;
-#else
-    portConLogf("ge: input: this SDL has no virtual joystick API; touch controls disabled\n");
-    return 0;
-#endif
 }
 
 static void inputDetach(void)
 {
-    /* SDL device indices move when another pad is unplugged; instance IDs do
-     * not. Never detach a different controller using the original index. */
-    s_DeviceIndex = inputVirtualIndex();
-    if (s_Joy == NULL && s_DeviceIndex < 0)
+    if (s_Joy == NULL && s_Ctrl == NULL && s_Instance == 0)
     {
         return;
     }
-    /* Close any player slot first: SDL_GameControllerClose must happen before
-     * the device disappears, or the slot keeps a detached handle. */
-    if (s_Instance >= 0)
+    if (s_Instance != 0)
     {
         portAndroidInputForgetVirtual();
     }
     if (s_Ctrl != NULL)
     {
-        SDL_GameControllerClose(s_Ctrl);
+        SDL_CloseGamepad(s_Ctrl);
         s_Ctrl = NULL;
     }
     if (s_Joy != NULL)
     {
-        SDL_JoystickClose(s_Joy);
+        SDL_CloseJoystick(s_Joy);
         s_Joy = NULL;
     }
-    if (s_DeviceIndex >= 0)
+    if (s_Instance != 0)
     {
-        SDL_JoystickDetachVirtual(s_DeviceIndex);
+        SDL_DetachVirtualJoystick(s_Instance);
+        s_Instance = 0;
     }
-    s_DeviceIndex = -1;
-    s_Instance = -1;
     s_ShadowButtons = 0;
     portAndroidInputDevicesChanged();
 }
@@ -224,7 +198,7 @@ void portAndroidInputInit(void)
     portAndroidInputReset();
     s_Shutdown = 0;
     s_AttachRetryAt = 0;
-    portConLogf("ge: input: Android touch bridge ready\n");
+    portConLogf("ge: input: Android touch bridge ready (SDL3)\n");
 }
 
 void portAndroidInputPump(void)
@@ -240,7 +214,7 @@ void portAndroidInputPump(void)
     }
     if (!inputActive())
     {
-        if (s_Joy != NULL || s_DeviceIndex >= 0)
+        if (s_Joy != NULL || s_Instance != 0)
         {
             inputDetach();
         }
@@ -248,13 +222,13 @@ void portAndroidInputPump(void)
     }
     if (s_Joy == NULL)
     {
-        const Uint32 now = SDL_GetTicks();
+        const Uint64 now = SDL_GetTicks();
 
-        if (s_AttachRetryAt != 0 && (Sint32) (now - s_AttachRetryAt) < 0)
+        if (s_AttachRetryAt != 0 && now < s_AttachRetryAt)
         {
             return;
         }
-        s_AttachRetryAt = now + 1000;
+        s_AttachRetryAt = now + 1000u;
         if (!inputAttach())
         {
             return;
@@ -276,7 +250,7 @@ void portAndroidInputPump(void)
         if ((Sint16) axes[i] != s_ShadowAxis[i])
         {
             s_ShadowAxis[i] = (Sint16) axes[i];
-            SDL_JoystickSetVirtualAxis(s_Joy, i, s_ShadowAxis[i]);
+            SDL_SetJoystickVirtualAxis(s_Joy, i, s_ShadowAxis[i]);
             changed = 1;
         }
     }
@@ -288,8 +262,7 @@ void portAndroidInputPump(void)
         {
             if (diff & (1u << i))
             {
-                SDL_JoystickSetVirtualButton(s_Joy, i,
-                        (buttons & (1u << i)) ? 1 : 0);
+                SDL_SetJoystickVirtualButton(s_Joy, i, (buttons & (1u << i)) != 0);
             }
         }
         s_ShadowButtons = buttons;
@@ -297,9 +270,7 @@ void portAndroidInputPump(void)
     }
     if (changed || portAndroidInputVirtualInSlot())
     {
-        /* The virtual driver only copies hwdata into a handle's arrays here;
-         * the pad merge in the same tick reads that handle directly. */
-        SDL_JoystickUpdate();
+        SDL_UpdateJoysticks();
     }
 }
 
@@ -311,14 +282,13 @@ void portAndroidInputShutdown(void)
     }
     s_Shutdown = 1;
     __atomic_store_n(&s_WantActive, 0, __ATOMIC_RELEASE);
-    if (SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER))
+    if (SDL_WasInit(SDL_INIT_JOYSTICK | SDL_INIT_GAMEPAD))
     {
         inputDetach();
     }
     s_Joy = NULL;
     s_Ctrl = NULL;
-    s_DeviceIndex = -1;
-    s_Instance = -1;
+    s_Instance = 0;
 }
 
 void portAndroidInputReset(void)
@@ -333,12 +303,12 @@ void portAndroidInputReset(void)
     __atomic_store_n(&s_Buttons, 0u, __ATOMIC_RELAXED);
 }
 
-int portAndroidInputVirtualDeviceIndex(void)
+SDL_JoystickID portAndroidInputVirtualID(void)
 {
-    return inputVirtualIndex();
+    return s_Instance;
 }
 
-SDL_GameController *portAndroidInputVirtualController(void)
+SDL_Gamepad *portAndroidInputVirtualController(void)
 {
     return s_Ctrl;
 }
@@ -363,9 +333,8 @@ unsigned int portAndroidInputButtonMask(void)
 }
 
 /* ---- raphnet HID backend is not built for Android ------------------------
- * input_pc.c still calls this interface.  Weak definitions keep the Android
- * link self-contained while allowing a future raphnet.c build to override
- * them.  Retroid/Bluetooth/USB pads all arrive through SDL.
+ * input_pc.c / input_assign.c still call this interface.  Weak definitions
+ * keep the Android link self-contained; physical pads arrive through SDL3.
  */
 #if defined(__ANDROID__)
 __attribute__((weak)) s32 portRaphnetAvailable(void) { return 0; }

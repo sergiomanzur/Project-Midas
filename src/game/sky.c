@@ -1,13 +1,12 @@
 #include <ultra64.h>
+#include "port_util.h" /* portEnv*: cached environment switches */
 #include <memp.h>
 #include "sky.h"
 
-#ifndef TARGET_N64
 #include <stdio.h>  /* GE_ROOM_AUDIT sky frame-to-frame jitter probe */
 #include <stdlib.h> /* GE_SKY_DOME knob */
 #include "matrixmath.h"
 #include "options.h" /* PORT_HUD_ANCHOR: the backdrop fills' SPAN marker */
-#endif
 #include "player.h"
 #include "unk_092E50.h"
 #include "bondview.h"
@@ -17,10 +16,15 @@
 #include "othermodemicrocode.h"
 #include "fr.h"
 #include "image_bank.h"
+#include "port_game.h"
+
+/* PORT: libm tanf. include/math.h shadows the system header and does not
+ * declare it, so this was an implicit int tanf(): the float argument went out
+ * as a double and the result was read from eax (garbage) - GE_SKY_CONCSCALE=1. */
+extern float tanf(float);
 
 #define SKYABS(val) (val >= 0.0f ? (val) : -(val))
 
-#ifndef TARGET_N64
 /* Zoom lock: concavity is a matched pair of pixel shifts, the corner ray tilted
  * down by C px (skyGetWorldPosFromScreenPos) and the projected vertex shifted
  * back up by the same C (sub_GAME_7F097388). Both sites must use this shared
@@ -34,7 +38,7 @@ static f32 skyConcavityPixels(void)
      * shift and let clouds tile down into the flat sky band near the horizon,
      * so it is off unless GE_SKY_CONCSCALE=1. */
     static s32 scale = -1;
-    if (scale < 0) { extern char *getenv(const char *); const char *e = getenv("GE_SKY_CONCSCALE"); scale = (e != NULL && e[0] != '0') ? 1 : 0; }
+    portEnvNonZero("GE_SKY_CONCSCALE", &scale);
     if (!scale) return concavity;
 
     if (concavity != 0.0f)
@@ -50,7 +54,6 @@ static f32 skyConcavityPixels(void)
 
     return concavity;
 }
-#endif
 
 // bss
 s32 g_SkyStageNum;
@@ -73,12 +76,8 @@ void skyGetWorldPosFromScreenPos(f32 offset_x, f32 offset_y, coord3d* out) {
     player_mtxf = currentPlayerGetViewToWorldMtxf();
     coords.x = getPlayer_c_screenleft() + offset_x;
     screen_top = getPlayer_c_screentop();
-#ifndef TARGET_N64
     /* Zoom lock, ray half (see skyConcavityPixels). Stages with concavity 0 (Dam) are untouched. */
     concavity = skyConcavityPixels();
-#else
-    concavity = fogGetCurrentEnvironmentp()->WaterConcavity;
-#endif
     coords.y = concavity + (offset_y + screen_top);
     transformAndNormalizeByLength2Dto3D(&coords, out, 100.0f);
     mtx4RotateVecInPlace(player_mtxf, out->f);
@@ -119,7 +118,6 @@ bool skyIsScreenCornerInSky(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
     {
         sp2c = (fogGetCurrentEnvironmentp()->CloudRepeat - eye->y) / sp24;
 
-#ifndef TARGET_N64
         { /* Optional sky convexity: instead of the authentic infinite flat
            * cloud plane, use an eye-centred spherical cap y(d) = CloudRepeat -
            * d^2/(2R) so low rays hit a finite horizon. GE_SKY_DOME=<radius>
@@ -130,7 +128,6 @@ bool skyIsScreenCornerInSky(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
 
             if (domeR < -1.0f)
             {
-                extern char *getenv(const char *);
                 const char *e = getenv("GE_SKY_DOME");
                 /* Defaults to 0 (flat, N64-authentic), because the eye-centred
                  * dome made the sky appear to turn faster than the camera and
@@ -150,11 +147,9 @@ bool skyIsScreenCornerInSky(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
                 }
             }
         }
-#endif
 
         f12_2 = sqrtf(corner3dpos->f[0] * corner3dpos->f[0] + corner3dpos->f[2] * corner3dpos->f[2]) * sp2c;
 
-#ifndef TARGET_N64
         { /* Edge feather: the flat plane is cut at the 300000 clamp before the
            * elevation fade finishes, so ramp the fade to 1.0 at the cut (cubic
            * ease). With the dome enabled this is nearly inert. */
@@ -166,7 +161,6 @@ bool skyIsScreenCornerInSky(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
             dr = dr * dr * dr;
             *dstfrac = *dstfrac + (1.0f - *dstfrac) * dr;
         }
-#endif
 
         if (f12_2 > 300000)
         {
@@ -220,7 +214,6 @@ bool skyIsCornerInWater(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
         sp2c = (fogGetCurrentEnvironmentp()->WaterRepeat - eye->y) / sp24;
         f12_2 = sqrtf(corner3dpos->f[0] * corner3dpos->f[0] + corner3dpos->f[2] * corner3dpos->f[2]) * sp2c;
 
-#ifndef TARGET_N64
         { /* EDGE FEATHER: the water plane's mirror of the cloud cut -
            * see skyIsScreenCornerInSky above. */
             f32 dr = f12_2 / 300000.0f;
@@ -231,7 +224,6 @@ bool skyIsCornerInWater(coord3d *corner3dpos, coord3d *dstpos, f32 *dstfrac)
             dr = dr * dr * dr;
             *dstfrac = *dstfrac + (1.0f - *dstfrac) * dr;
         }
-#endif
 
         if (f12_2 > 300000)
         {
@@ -321,11 +313,6 @@ f32 skyRound(f32 arg0)
  * view-rect edge in 10.2 units, i.e. (left + width) * 4. The N64 arms are
  * spelled out rather than derived from one another so the expressions stay
  * textually what they were before this change. */
-#ifdef TARGET_N64
-#define SKY_EDGE_LAST_PX 0.25f /* the RDP's inclusive last pixel */
-#define SKY_EDGE_LAST(hi) ((hi) - 1.0f)
-#define skyClampEdge(v, lo, hi) skyClamp((v), (lo), SKY_EDGE_LAST(hi))
-#else
 #define SKY_EDGE_LAST_PX 0.0f
 #define SKY_EDGE_LAST(hi) (hi)
 static f32 skyClampEdge(f32 v, f32 lo, f32 hi)
@@ -342,32 +329,22 @@ static f32 skyClampEdge(f32 v, f32 lo, f32 hi)
 
     return v;
 }
-#endif
 
 
-#ifndef TARGET_N64
 /* Debug: GE_SKYDBGCOL=1 draws the sky pure blue and clouds pure red, so a
  * capture tells sky from fogged world from glass at a glance. Affects sky.c
  * only; world fog colour is untouched. */
 static s32 skyDbgColour(void)
 {
     static s32 dbg = -1;
-    if (dbg < 0)
-    {
-        extern char *getenv(const char *);
-        const char *e = getenv("GE_SKYDBGCOL");
-        dbg = (e != NULL && e[0] != '0') ? 1 : 0;
-    }
-    return dbg;
+    return portEnvNonZero("GE_SKYDBGCOL", &dbg);
 }
-#endif
 
 void skyChooseCloudVtxColour(SkyRelated18 *arg0, f32 arg1)
 {
     f32 r = fogGetCurrentEnvironmentp()->Red;
     f32 g = fogGetCurrentEnvironmentp()->Green;
     f32 b = fogGetCurrentEnvironmentp()->Blue;
-#ifndef TARGET_N64
     if (skyDbgColour())
     {
         r = 0.0f; g = 0.0f; b = 255.0f;
@@ -377,7 +354,6 @@ void skyChooseCloudVtxColour(SkyRelated18 *arg0, f32 arg1)
         arg0->a = 0xff;
         return;
     }
-#endif
     u32 unused;
 
     arg0->r = r + fogGetCurrentEnvironmentp()->CloudRed   * (1.0f - r / 255.0f) * (1.0f - arg1);
@@ -448,22 +424,16 @@ void skyTick(void)
     {
         g_SkyCloudOffset -= 4096.0f;
     }
-#ifndef TARGET_N64
     { /* Debug: GE_SKY_NOSCROLL=1 pins the cloud scroll phase so screenshot A/B
        * comparisons between runs compare geometry, not scroll offset. Capture
        * tool only. */
-        extern char *getenv(const char *);
         static s32 noscroll = -1;
-        if (noscroll < 0)
-        {
-            noscroll = getenv("GE_SKY_NOSCROLL") != NULL;
-        }
+        portEnvSet("GE_SKY_NOSCROLL", &noscroll);
         if (noscroll)
         {
             g_SkyCloudOffset = 0.0f;
         }
     }
-#endif
 }
 
 Gfx* sub_GAME_7F09343C(Gfx*, s32);
@@ -529,10 +499,23 @@ Gfx *skyRender(Gfx *gdl)
     scale = get_room_data_float1() / 30.0f;
     sp430 = FALSE;
     env = fogGetCurrentEnvironmentp();
+    {   /* GE_SKYDBG=1 (diag): the sky record every 120th draw - a cart's script may set it (Paradox) */
+        static s32 dbg = -1, calls;
+
+        if (dbg < 0)
+        {
+            dbg = getenv("GE_SKYDBG") != NULL;
+        }
+        if (dbg && (calls++ % 120) == 0)
+        {
+            printf("ge: sky: clouds=%d rgb=%d,%d,%d repeat=%.0f cloud rgb=%.0f,%.0f,%.0f\n", env->Clouds, env->Red, env->Green, env->Blue,
+                   env->CloudRepeat, env->CloudRed, env->CloudGreen, env->CloudBlue);
+        }
+    }
 
     if (!fogGetCurrentEnvironmentp()->Clouds)
     {
-        if (getPlayerCount() == 1)
+        if (getPlayerCount() == 1 || portCoopActive())   /* Co-Op: the mission's sky colour in every view */
         {
             gDPSetCycleType(gdl++, G_CYC_FILL);
 
@@ -551,16 +534,12 @@ Gfx *skyRender(Gfx *gdl)
 
         gDPSetRenderMode(gdl++, G_RM_NOOP, G_RM_NOOP2);
 
-#ifndef TARGET_N64
         PORT_HUD_ANCHOR(gdl, PORT_HUD_ANCHOR_SPAN);   /* the player's backdrop: see the band below */
-#endif
         gDPFillRectangle(gdl++,
                 g_CurrentPlayer->viewleft, g_CurrentPlayer->viewtop,
                 (g_CurrentPlayer->viewleft + g_CurrentPlayer->viewx) - 1,
                 (g_CurrentPlayer->viewtop + g_CurrentPlayer->viewy) - 1);
-#ifndef TARGET_N64
         PORT_HUD_ANCHOR_OFF(gdl);
-#endif
 
         gDPPipeSync(gdl++);
         return gdl;
@@ -585,14 +564,11 @@ Gfx *skyRender(Gfx *gdl)
     skyIsCornerInWater(&sp68c, &sp5cc, &sp564);
     skyIsCornerInWater(&sp680, &sp5c0, &sp560);
 
-#ifndef TARGET_N64
     { /* Debug: GE_SKY_PROBE=1 logs once a second the FOV, the world XZ where
        * the screen-centre ray hits the cloud plane (which must stay constant
        * while zooming with a still camera), and corner 0's hit. If the centre
        * hit holds while clouds visibly slide, the fault is in the renderer; if
        * it moves with FOV, it's in the game-side ray math. */
-        extern char *getenv(const char *);
-        extern int printf(const char *, ...);
         static int skyprobe = -1;
         static u32 skyprobecalls;
         if (skyprobe < 0)
@@ -619,7 +595,6 @@ Gfx *skyRender(Gfx *gdl)
             }
         }
     }
-#endif
 
     if (sp538 != sp530)
     {
@@ -1101,7 +1076,6 @@ Gfx *skyRender(Gfx *gdl)
             gDPSetCycleType(gdl++, G_CYC_FILL);
             gDPSetRenderMode(gdl++, G_RM_NOOP, G_RM_NOOP2);
             gDPSetTexturePersp(gdl++, G_TP_NONE);
-#ifndef TARGET_N64
             {   /* Keep this FILL band inside the view rect: a FILL rect's
                  * lower-right edge is inclusive, so the exclusive view edge
                  * would paint one pixel past it. That pixel shows as a sky-blue
@@ -1123,52 +1097,12 @@ Gfx *skyRender(Gfx *gdl)
                 gDPFillRectangle(gdl++, fx0, fy0, fx1, fy1);
                 PORT_HUD_ANCHOR_OFF(gdl);
             }
-#else
-            gDPFillRectangle(gdl++, (s32)(f14 * 0.25f), (s32)(f16 * 0.25f), (s32)(f2 * 0.25f), (s32)(f12 * 0.25f));
-#endif
             gDPPipeSync(gdl++);
             gDPSetTexturePersp(gdl++, G_TP_PERSP);
         }
         else
         {
             gDPPipeSync(gdl++);
-
-#ifndef TARGET_N64
-            { /* diagnostic (GE_DUMP_BOND): what image does the water use? */
-                extern char *getenv(const char *);
-                static int logged;
-                if (logged < 2 && getenv("GE_DUMP_BOND") != NULL)
-                {
-                    extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-                    sImageTableEntry *ent = &skywaterimages[fogGetCurrentEnvironmentp()->WaterImageId];
-                    f32 v[6];
-                    logged++;
-                    v[0] = (f32)fogGetCurrentEnvironmentp()->WaterImageId;
-                    v[1] = (f32)ent->index;
-                    v[2] = (f32)ent->width;
-                    v[3] = (f32)ent->height;
-                    v[4] = (f32)ent->format;
-                    v[5] = (f32)ent->depth;
-                    ge_dbg_vec("waterimg id/idx/w/h/fmt/depth", v, 6);
-                    if (ent->index >= 0x10000000u)
-                    { /* promoted: index -> texel data; the pool RECORD holds
-                       * the REAL format (texSelect reads it, not the entry) */
-                        extern void ge_dbg_gfxdump(const char *tag, void *gdl, int count);
-                        extern struct tex *texFindInPool(s32 texturenum, struct texpool *pool);
-                        u16 texnum = ((u16 *)ent->index)[-4];
-                        struct tex *rec = texFindInPool(texnum, NULL);
-                        f32 w2[2];
-                        w2[0] = (f32)texnum;
-                        w2[1] = (f32)(uintptr_t)rec;
-                        ge_dbg_vec("waterpool texnum/rec", w2, 2);
-                        if (rec != NULL)
-                        {
-                            ge_dbg_gfxdump("waterrec", rec, 2);
-                        }
-                    }
-                }
-            }
-#endif
 
             texSelect(&gdl, &skywaterimages[fogGetCurrentEnvironmentp()->WaterImageId], 1, 0, 2);
             gdl = sub_GAME_7F09343C(gdl, 0); // ???
@@ -1184,7 +1118,6 @@ Gfx *skyRender(Gfx *gdl)
                     sp274[1].unk2c++;
                     sp274[2].unk2c++;
                     sp274[3].unk2c++;
-#ifndef TARGET_N64
                     /* The quarter-pixel nudge that separates the two halves of
                      * the water quad runs AFTER the clamp, so with the vertices
                      * now sitting on the exclusive bottom edge it walks one
@@ -1201,7 +1134,6 @@ Gfx *skyRender(Gfx *gdl)
                             sp274[i].unk2c = bottom;
                         }
                     }
-#endif
                 }
 
                 gdl = skyRenderTri(gdl, &sp274[3], &sp274[2], &sp274[0], 130.0f, TRUE);
@@ -1611,13 +1543,11 @@ Gfx *skyRender(Gfx *gdl)
 
     if (1);
 
-#ifndef TARGET_N64
     if (skyDbgColour())
     {
         gDPSetEnvColor(gdl++, 0, 0, 255, 0xff);
     }
     else
-#endif
     gDPSetEnvColor(gdl++, fogGetCurrentEnvironmentp()->Red, fogGetCurrentEnvironmentp()->Green, fogGetCurrentEnvironmentp()->Blue, 0xff);
     gDPSetCombineLERP(gdl++,
             SHADE, ENVIRONMENT, TEXEL0, ENVIRONMENT, 0, 0, 0, SHADE,
@@ -1642,7 +1572,6 @@ Gfx *skyRender(Gfx *gdl)
             sp94[i].unk2c = skyClampEdge(sp94[i].unk2c, getPlayer_c_screentop() * 4.0f, (getPlayer_c_screentop() + getPlayer_c_screenheight()) * 4.0f);
         }
 
-#ifndef TARGET_N64
         { /* Debug: GE_SKY_PROBE=2 logs, once a second, three checks for the sky
            * rotating out of step with the camera (skyclose, skypivot, skyzen).
            * Each compares where the sky puts a cloud point with where the
@@ -1732,18 +1661,13 @@ Gfx *skyRender(Gfx *gdl)
                 }
             }
         }
-#endif
 
-#ifndef TARGET_N64
         { /* GE_ROOM_AUDIT jitter probe: each frame, project sky fan corner 0
            * through both the sky's float view-projection (sp1ec) and the
            * fixed-point camera matrix the world uses (field_10E0). Deltas
            * oscillating frame to frame under camera motion indicate a
            * sky-vs-world matrix mismatch. */
-            extern s32 portRoomAuditEnabled(void);
             if (portRoomAuditEnabled()) {
-                extern char *getenv(const char *);
-                extern u32 portRoomAuditGetFrame(void);
                 Mtxf fixedm;
                 f32 wx = sp4b4[0].unk00, wy = sp4b4[0].unk04, wz = sp4b4[0].unk08;
                 f32 fw, fx, fy, qw, qx, qy;
@@ -1771,7 +1695,6 @@ Gfx *skyRender(Gfx *gdl)
                 }
             }
         }
-#endif
 
         if (s1 == 4)
         {
@@ -1889,13 +1812,9 @@ void sub_GAME_7F097388(SkyRelated18 *arg0, Mtxf *arg1, u16 arg2, f32 arg3, f32 a
     arg5->unk20 = sp60;
     arg5->unk24 = sp64;
     arg5->unk28 = sp38[0];
-#ifndef TARGET_N64
     /* Zoom lock, vertex half: must undo the same pixel offset the ray side
      * added, or the whole sky sits off the screen corners by the difference. */
     arg5->unk2c = sp38[1] - skyConcavityPixels() * 4.0f;
-#else
-    arg5->unk2c = sp38[1] - fogGetCurrentEnvironmentp()->WaterConcavity * 4.0f;
-#endif
     arg5->unk30 = sp38[2];
     arg5->unk34 = f22;
 
@@ -2063,15 +1982,11 @@ Gfx *skyRenderTri(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated38
 
     sp440 = 1.0f / sp444;
 
-#ifndef TARGET_N64
     { /* Pass this triangle's exact float corners to the renderer before the
        * fixed-point RDP packing below quantizes them, which fixes sky jitter
        * (see gfx_pc gfx_rdp_triangle). The returned sequence number goes into a
        * G_NOOP marker ahead of the RDP stream to pair the command with its
        * entry. */
-        extern u32 ge_sky_push(s32 n, const f32 *x, const f32 *y, const f32 *s, const f32 *t,
-                               const f32 *iw, const f32 *r, const f32 *g, const f32 *b,
-                               const f32 *a, f32 stmul);
         SkyRelated38 *pv[3];
         f32 px[3], py[3], ps_[3], pt_[3], piw[3], pr[3], pg[3], pb[3], pa[3];
         s32 pi;
@@ -2092,7 +2007,6 @@ Gfx *skyRenderTri(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated38
         seq = ge_sky_push(3, px, py, ps_, pt_, piw, pr, pg, pb, pa, arg4 / 65536.0f);
         gImmp1(gdl++, G_NOOP, 0x53590000 | seq);
     }
-#endif
 
     sp484 = arg1;
     sp480 = arg2;
@@ -2586,13 +2500,9 @@ Gfx *skyRenderFull(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated3
 
     sp3c0 = arg5 / 65536.0f;
 
-#ifndef TARGET_N64
     { /* float sidechannel, trapezoid variant - see skyRenderTri. The fan
        * in the decoder walks the perimeter, so push TL,TR,BR,BL (args
        * arrive TL,TR,BL,BR from the caller). */
-        extern u32 ge_sky_push(s32 n, const f32 *x, const f32 *y, const f32 *s, const f32 *t,
-                               const f32 *iw, const f32 *r, const f32 *g, const f32 *b,
-                               const f32 *a, f32 stmul);
         SkyRelated38 *pv[4];
         f32 px[4], py[4], ps_[4], pt_[4], piw[4], pr[4], pg[4], pb[4], pa[4];
         s32 pi;
@@ -2613,7 +2523,6 @@ Gfx *skyRenderFull(Gfx *gdl, SkyRelated38 *arg1, SkyRelated38 *arg2, SkyRelated3
         seq = ge_sky_push(4, px, py, ps_, pt_, piw, pr, pg, pb, pa, arg5 / 65536.0f);
         gImmp1(gdl++, G_NOOP, 0x53590000 | seq);
     }
-#endif
 
     sp4b8 = arg2->unk28 - arg1->unk28;
     sp4b4 = arg2->unk2c - arg1->unk2c;

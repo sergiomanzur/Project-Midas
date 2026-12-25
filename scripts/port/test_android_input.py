@@ -21,7 +21,7 @@ class AndroidInputTests(unittest.TestCase):
         source = (ROOT / "port/android/android_input.c").read_text(encoding="utf-8")
         state = source[source.index("/* Keep in step"):source.index("/* Game-thread only. */")]
         reset = source[source.index("void portAndroidInputReset(void)"):
-                       source.index("int portAndroidInputVirtualDeviceIndex(void)")]
+                       source.index("SDL_JoystickID portAndroidInputVirtualID(void)")]
         getters = source[source.index("int portAndroidInputAxisValue(int axis)"):
                          source.index("/* ---- raphnet HID backend")]
         jni = source[source.index("/* ---- JNI:"):]

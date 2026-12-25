@@ -1,8 +1,5 @@
 #include <ultra64.h>
-#ifndef TARGET_N64
-#include <stdint.h>
 #include <stdio.h> /* MP startpad/spawn debug log */
-#endif
 #include <memp.h>
 #include <bondconstants.h>
 #include <boss.h>
@@ -18,28 +15,10 @@
 #include "game/player.h"
 #include "game/ramromreplay.h"
 #include "game/stan.h"
-#include "mprules.h"
-
-#ifdef PORT_LP64
-struct IntroCamText g_IntroCamTable[INTROCAM_TABLE_MAX];
-s32 g_IntroCamTableCount = 0;
-
-char *portIntroCamText(struct SetupIntroCamera *cam, int which)
-{
-    s32 i;
-
-    for (i = 0; i < g_IntroCamTableCount; i++)
-    {
-        if (g_IntroCamTable[i].cam == cam)
-        {
-            return (which == 1) ? g_IntroCamTable[i].text1 : g_IntroCamTable[i].text2;
-        }
-    }
-
-    return NULL;
-}
-#endif
-
+/* PORT: these declare functions this file called undeclared (implicit int on 64-bit) */
+#include "chraction.h"
+#include "loadobjectmodel.h"
+#include "port_game.h"
 
 /**
  * Address 0x8002A780.
@@ -97,6 +76,203 @@ u32 weaponLoadProjectileModels(ITEM_IDS modelid)
     return 0;
 }
 
+/* CO-OP SPAWN (docs/port/coop.md): a solo setup has one start pad, and
+ * bondviewGetRandomSpawnPadIndex can only hand every player pad 0. Players 2-4
+ * start a step beside, then behind, player 1 - a spot is taken only if the
+ * floor walks there from the pad without crossing an edge and sits within a
+ * step's height of it. With none, the player keeps the pad (players pass
+ * through each other while they overlap, bondview2.c). */
+static void portCoopSpreadSpawn(struct coord3d *pos, StandTile **stan, struct coord3d *look);
+
+/* CO-OP RESPAWN (bondview2.c mp_respawn_handler; Murk: "when respawning let's
+ * respawn at the mission start"): back on start pad `pad`, players 2-4 spread
+ * a step aside as at the start. It used to be beside the first living
+ * teammate. */
+void portCoopRespawnAtStart(struct coord3d *pos, StandTile **stan, s32 pad)
+{
+    if (get_cur_playernum() > 0)
+    {
+        portCoopSpreadSpawn(pos, stan, &g_Startpad[pad]->look);
+    }
+}
+
+/* 8-PLAYER ONLINE (docs/port/netplay.md "8-player online"): an arena with
+ * fewer live start pads than seats (Temple, Basement, Stack, Bunker have 5)
+ * makes Rare's walk fall back to a random pad, which can be one a player
+ * stands on. Above MAX_LOCAL_PLAYERS seats only (offline never gets here), a
+ * pad another living player is standing on is shared: this player takes a
+ * spread spot beside it, as Co-Op does.
+ * Capture the Flag at any size too: a team starts at its own flag, often one pad for all of them
+ * (tester 2026-12-16: "CTF teams spawn inside one another"). */
+void portMpSpawnShare(struct coord3d *pos, StandTile **stan, s32 pad)
+{
+    const s32 me = get_cur_playernum();
+    s32 i;
+
+    if ((getPlayerCount() <= MAX_LOCAL_PLAYERS && get_scenario() != SCENARIO_CTF) || portCoopActive() || pad < 0 || pad >= startpadcount)
+    {
+        return;
+    }
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
+    {
+        struct player *p = g_playerPointers[i];
+        f32 dx, dz;
+
+        if (i == me || p == NULL || p->prop == NULL || p->bonddead)
+        {
+            continue;
+        }
+        dx = p->field_488.collision_position.x - g_Startpad[pad]->pos.x;
+        dz = p->field_488.collision_position.z - g_Startpad[pad]->pos.z;
+        if (dx * dx + dz * dz < 100.0f * 100.0f)
+        {
+            portCoopSpreadSpawn(pos, stan, &g_Startpad[pad]->look);
+            return;
+        }
+    }
+}
+
+/* a living chr (a real one: the players' own bodies are PROP_TYPE_VIEWER)
+ * stands within a body's width of (x, y, z) - Jungle's Natalya starts beside
+ * Bond, and players 2-4 spawned inside her (Murk 2026-11-01) */
+static s32 portCoopSpotTaken(f32 x, f32 y, f32 z)
+{
+    const f32 clear = 60.0f;
+    s32 i;
+
+    for (i = 0; i < get_numguards(); i++)
+    {
+        ChrRecord *chr = &g_ChrSlots[i];
+        PropRecord *prop = chr->prop;
+        f32 dx, dz, dy;
+
+        if (chr->model == NULL || prop == NULL || prop->type != PROP_TYPE_CHR || chrIsDead(chr))
+        {
+            continue;
+        }
+        dx = prop->pos.x - x;
+        dz = prop->pos.z - z;
+        dy = prop->pos.y - y;
+        if (dx * dx + dz * dz < clear * clear && dy < 200.0f && dy > -200.0f)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 8-PLAYER ONLINE: another player (not this one) stands within `clear` of
+ * (x, z). Above MAX_LOCAL_PLAYERS seats the spread runs out of first choices
+ * on a tight start (Facility's), two players took the SAME spot, and players
+ * at one exact point turned their positions NaN when collision came on at the
+ * end of the intro swirl (proto 67 soak, Co-Op Facility / Dam). */
+static s32 portSpawnPlayerNear(f32 x, f32 z, f32 clear)
+{
+    s32 i;
+
+    for (i = 0; i < MAX_PLAYER_COUNT; i++)
+    {
+        const struct player *p = g_playerPointers[i];
+        f32 dx, dz;
+
+        if (i == get_cur_playernum() || p == NULL)
+        {
+            continue;
+        }
+        dx = p->field_488.collision_position.x - x;
+        dz = p->field_488.collision_position.z - z;
+        if (dx * dx + dz * dz < clear * clear)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void portCoopSpreadSpawn(struct coord3d *pos, StandTile **stan, struct coord3d *look)
+{
+    s32 pass;
+    static const f32 offs[][2] = { { 1.0f, 0.0f }, { -1.0f, 0.0f }, { 0.0f, -1.0f },
+                                   { 1.0f, -1.0f }, { -1.0f, -1.0f }, { 0.0f, 1.0f },
+                                   { 1.0f, 1.0f }, { -1.0f, 1.0f } };   /* 8: players 2-8 each a spot of their own (8 seats online) */
+    const s32 n = (s32) (sizeof(offs) / sizeof(offs[0]));
+    const f32 step = 80.0f;
+    f32 fx = look->f[0];
+    f32 fz = look->f[2];
+    f32 len = sqrtf(fx * fx + fz * fz);
+    f32 h0;
+    s32 k;
+
+    if (*stan == NULL)
+    {
+        return;
+    }
+    if (len < 0.001f)
+    {
+        fx = 0.0f;
+        fz = 1.0f;
+    }
+    else
+    {
+        fx /= len;
+        fz /= len;
+    }
+    h0 = bondviewYPositionRelated(*stan, pos->f[0], pos->f[2]);
+
+    /* pass 0 wants a spot no chr stands on; pass 1, as before, any spot the
+     * floor reaches (better than keeping the pad). Above MAX_LOCAL_PLAYERS
+     * seats (online only) every pass also refuses a spot another player
+     * holds, and a half-step ring is tried before giving up: passes 0 / 1
+     * at a step and half a step, free of chrs and players; pass 2 any floor
+     * no other player stands exactly on. Capture the Flag, any size: two steps
+     * out before half a step (a corridor's base has few spots one step away). */
+    {
+        const s32 ctf = !portCoopActive() && get_scenario() == SCENARIO_CTF;
+        const s32 many = ctf || getPlayerCount() > MAX_LOCAL_PLAYERS;
+        const s32 passes = ctf ? 4 : many ? 3 : 2;
+
+        for (pass = 0; pass < passes; pass++)
+        for (k = 0; k < n; k++)
+        {
+            const s32 o = (get_cur_playernum() + n - 1 + k) % n;
+            const f32 st = (ctf && pass == 1) ? step * 2.0f : (many && pass == passes - 2) ? step * 0.5f : step;
+            /* side = the look turned a quarter; forward = the look */
+            const f32 tx = pos->f[0] + (fz * offs[o][0] + fx * offs[o][1]) * st;
+            const f32 tz = pos->f[2] + (-fx * offs[o][0] + fz * offs[o][1]) * st;
+            StandTile *tile = *stan;
+            const s32 anyfloor = (pass == passes - 1);
+
+            if (walkTilesBetweenPoints_NoCallback(&tile, pos->f[0], pos->f[2], tx, tz) && tile != NULL
+                && isPointInsideTriStandTileUnscaled_Maybe(tile, tx, tz))
+            {
+                const f32 h = bondviewYPositionRelated(tile, tx, tz);
+
+                if (h - h0 < 40.0f && h0 - h < 40.0f && (anyfloor || !portCoopSpotTaken(tx, pos->f[1], tz))
+                    && (!many || !portSpawnPlayerNear(tx, tz, anyfloor ? 1.0f : 40.0f)))
+                {
+                    pos->f[0] = tx;
+                    pos->f[2] = tz;
+                    *stan = tile;
+                    return;
+                }
+            }
+        }
+        if (many && portSpawnPlayerNear(pos->f[0], pos->f[2], 1.0f))
+        {   /* nowhere to go: at least never the exact point another player holds */
+            const f32 nudge = 2.0f * (f32) get_cur_playernum();
+            StandTile *tile = *stan;
+
+            if (walkTilesBetweenPoints_NoCallback(&tile, pos->f[0], pos->f[2], pos->f[0] + fz * nudge, pos->f[2] - fx * nudge)
+                && tile != NULL)
+            {
+                pos->f[0] += fz * nudge;
+                pos->f[2] -= fx * nudge;
+                *stan = tile;
+            }
+        }
+    }
+}
+
 void bondviewLoadSetupIntroSection(void)
 {
 
@@ -143,7 +319,7 @@ void bondviewLoadSetupIntroSection(void)
     cameraFrameCounter2 = 0;
     start_look_angle = FLOAT_INIT;
 
-    if (bossGetStageNum() == LEVELID_CUBA)
+    if (portStageIsCredits())   /* PORT: not a Multiplayer cart's arena on Cuba's number (player.c) */
     {
         resolution = (s32)mempAllocBytesInBank(0x46EA0, MEMPOOL_STAGE);
         resolution = (resolution + 0x3f) & ~0x3F;
@@ -176,6 +352,7 @@ void bondviewLoadSetupIntroSection(void)
     g_TankTurretAngle = FLOAT_INIT;
     g_TankTurretTurn = FLOAT_INIT;
     g_ExplodeTankOnDeathFlag = 0;
+    portTankSeatsReset();   /* every seat's tank state, not only the current one's */
     is_timer_active = 1;
     g_PlayerInvincible = FALSE;
     g_CameraMode = 0;
@@ -188,9 +365,6 @@ void bondviewLoadSetupIntroSection(void)
     ptr_random06cam_entry = NULL;
     g_CurrentSetupIntroCamera = NULL;
     g_SetupIntroCameraCount = 0;
-#ifdef PORT_LP64
-    g_IntroCamTableCount = 0;
-#endif
     mission_timer = 0;
     watch_time_0 = 0;
     g_IntroAnimationIndex = 0;
@@ -210,12 +384,9 @@ void bondviewLoadSetupIntroSection(void)
                         && (check_ramrom_flags() == ((struct SetupIntroSpawn*)intro_record)->is_demo_playback))
                     {
                         g_Startpad[startpadcount] = &g_CurrentSetup.pads[((struct SetupIntroSpawn*)intro_record)->index];
-#ifndef TARGET_N64
                         { /* MP: only pads with a real tile under them are spawnable,
                            * since some stages (e.g. Complex) ship broken start
                            * pads that would drop the player into the void. */
-                            extern s32 getTileRoom(StandTile *tile);
-                            extern s32 isPointInsideTriStandTileUnscaled_Maybe(StandTile *tile, f32 p_x, f32 p_z);
                             PadRecord *sp = g_Startpad[startpadcount];
                             s32 sound = (sp->stan != NULL) && (sp->stan->id != 0)
                                      && isPointInsideTriStandTileUnscaled_Maybe(sp->stan, sp->pos.f[0], sp->pos.f[2]);
@@ -231,12 +402,9 @@ void bondviewLoadSetupIntroSection(void)
                                 startpadcount++;
                             }
                         }
-#else
-                        startpadcount++;
-#endif
                     }
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroSpawn));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSpawn));
                 }
                 break;
 
@@ -273,7 +441,7 @@ void bondviewLoadSetupIntroSection(void)
                         }
                     }
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroItem));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroItem));
                 }
                 break;
 
@@ -284,7 +452,7 @@ void bondviewLoadSetupIntroSection(void)
                         give_cur_player_ammo(((struct SetupIntroAmmo*)intro_record)->ammo_type, ((struct SetupIntroAmmo*)intro_record)->ammo_amount);
                     }
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroAmmo));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAmmo));
                 }
                 break;
 
@@ -295,15 +463,35 @@ void bondviewLoadSetupIntroSection(void)
                     if (g_IntroSwirl == NULL)
                     {
                         g_IntroSwirl = intro_swirl;
+                        {   /* how many swirl points follow in a row: the camera walk
+                             * (bondview2.c) ends on a point's "last" bit, and a cart
+                             * whose points carry none walked into the next records -
+                             * a garbage lookAt pad index, AV (Alfredo Lamberra) */
+                            struct SetupIntroSwirl *s = intro_swirl;
+
+                            g_PortIntroSwirlCount = 0;
+                            while (INTRO_TYPE(s) == INTROTYPE_SWIRL)
+                            {
+                                g_PortIntroSwirlCount++;
+                                s++;
+                            }
+                        }
                     }
 
+                    /* the conversion is in place: a second player's pass
+                     * (Co-Op runs this per player) would convert the floats */
+                    if (get_cur_playernum() != 0)
+                    {
+                        intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSwirl));
+                        break;
+                    }
                     intro_swirl->unk08.fval = intro_swirl->unk08.ival / M_U16_MAX_VALUE_F;
                     intro_swirl->unk0C.fval = intro_swirl->unk0C.ival / M_U16_MAX_VALUE_F;
                     intro_swirl->unk10.fval = intro_swirl->unk10.ival / M_U16_MAX_VALUE_F;
                     intro_swirl->unk14.fval = intro_swirl->unk14.ival / M_U16_MAX_VALUE_F;
                     intro_swirl->unk18.fval = intro_swirl->unk18.ival / M_U16_MAX_VALUE_F;
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroSwirl));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroSwirl));
                 }
                 break;
 
@@ -311,7 +499,7 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     g_IntroAnimationIndex = ((struct SetupIntroAnim*)intro_record)->intro_anim;
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroAnim));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroAnim));
                 }
                 break;
 
@@ -319,21 +507,17 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     g_CurrentPlayer->bondtype = ((struct SetupIntroCuff*)intro_record)->bondtype;
 
-#ifndef TARGET_N64
                     /* midas.ini [display] adzy: force the snow cuff regardless of the
                      * level intro; the matching body override is in
                      * solo_char_load (bondview2.c). Cosmetic only. */
                     {
-                        extern s32 portAdzyMode(void);
-
                         if (portAdzyMode())
                         {
                             g_CurrentPlayer->bondtype = CUFF_SNOW;
                         }
                     }
-#endif
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroCuff));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCuff));
                 }
                 break;
 
@@ -341,9 +525,7 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     if (get_cur_playernum() == 0)
                     {
-#ifndef PORT_LP64
                         ((struct SetupIntroCamera*)intro_record)->prev = g_CurrentSetupIntroCamera;
-#endif
                         g_CurrentSetupIntroCamera = (struct SetupIntroCamera*)intro_record;
                         g_SetupIntroCameraCount = g_SetupIntroCameraCount + 1;
 
@@ -353,37 +535,17 @@ void bondviewLoadSetupIntroSection(void)
                         ((struct SetupIntroCamera*)intro_record)->unk10.fval = ((struct SetupIntroCamera*)intro_record)->unk10.ival / M_U16_MAX_VALUE_F;
                         ((struct SetupIntroCamera*)intro_record)->unk14.fval = ((struct SetupIntroCamera*)intro_record)->unk14.ival / M_U16_MAX_VALUE_F;
 
-#ifdef PORT_LP64
-                        {
-                            struct SetupIntroCamera *cam = (struct SetupIntroCamera*)intro_record;
-                            u8 *t1 = langGet(cam->lang1c.lang_index[0]);
-                            u8 *t2 = (cam->lang20.lang_index != 0) ? langGet((u16)cam->lang20.lang_index) : NULL;
-
-                            if (g_IntroCamTableCount < INTROCAM_TABLE_MAX)
-                            {
-                                g_IntroCamTable[g_IntroCamTableCount].cam = cam;
-                                g_IntroCamTable[g_IntroCamTableCount].text1 = (char *)t1;
-                                g_IntroCamTable[g_IntroCamTableCount].text2 = (char *)t2;
-                                g_IntroCamTableCount++;
-                            }
-                        }
-#elif defined(TARGET_N64)
-                        ((struct SetupIntroCamera*)intro_record)->lang1c.lang_ptr = langGet(((struct SetupIntroCamera*)intro_record)->lang1c.lang_index[1]);
-#else
                         /* PORT: the text id sits in the low half of the raw word,
                          * which u16[1] only reaches on big-endian, so read it explicitly. */
                         ((struct SetupIntroCamera*)intro_record)->lang1c.lang_ptr = langGet(((struct SetupIntroCamera*)intro_record)->lang1c.lang_index[0]);
-#endif
 
-#ifndef PORT_LP64
                         if (((struct SetupIntroCamera*)intro_record)->lang20.lang_index != 0)
                         {
                             ((struct SetupIntroCamera*)intro_record)->lang20.lang_ptr = langGet((u16)((struct SetupIntroCamera*)intro_record)->lang20.lang_index);
                         }
-#endif
                     }
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroCamera));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCamera));
                 }
                 break;
 
@@ -405,7 +567,7 @@ void bondviewLoadSetupIntroSection(void)
 
                     if (watch_time_0);
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroWatch));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroWatch));
                 }
                 break;
 
@@ -413,15 +575,10 @@ void bondviewLoadSetupIntroSection(void)
                 {
                     intro_credits = (struct SetupIntroCredits*)intro_record;
 
-#ifdef TARGET_N64
-                    // hack: bad address math
-                    credits = (CreditsEntry*)((s32)g_ptrStageSetupFile + (s32)intro_credits->unk04);
-#else
                     /* PORT: the compiled-in setup already stores a real pointer
                      * (&credits_data_0), so skip the N64 base+offset rebase
                      * that broke the Cuba credits. */
                     credits = (CreditsEntry*)intro_credits->unk04;
-#endif
                     credits_pointer = credits;
 
                     // what is the point of this?
@@ -430,7 +587,7 @@ void bondviewLoadSetupIntroSection(void)
                         credits++;
                     }
 
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroCredits));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroCredits));
                 }
                 break;
 
@@ -439,7 +596,7 @@ void bondviewLoadSetupIntroSection(void)
                     #ifdef DEBUG
                         ossyncprintf("unknown bondstart type %d!\n",INTRO_TYPE(intro_record));
                     #endif
-                    intro_record = (struct SetupIntroEmpty*)((intptr_t)intro_record + sizeof(struct SetupIntroEmpty));
+                    intro_record = (struct SetupIntroEmpty*)((s32)intro_record + sizeof(struct SetupIntroEmpty));
                 }
                 break;
 
@@ -451,16 +608,17 @@ void bondviewLoadSetupIntroSection(void)
     {
         ptr_random06cam_entry = g_CurrentSetupIntroCamera;
         rand_camera_index = (s32)(randomGetNext() % (u32) g_SetupIntroCameraCount);
-#ifdef PORT_LP64
-        /* newest camera first, like the prev chain */
-        ptr_random06cam_entry = g_IntroCamTable[g_IntroCamTableCount - 1 - rand_camera_index].cam;
-#else
+        {
+            const s32 roll = rand_camera_index;
+
+            fprintf(stderr, "ge: intro: camera %d of %d (p%d, this machine's roll %d)\n", rand_camera_index,
+                    g_SetupIntroCameraCount, get_cur_playernum(), roll);
+        }
         while (rand_camera_index > 0)
         {
             rand_camera_index--;
             ptr_random06cam_entry = ptr_random06cam_entry->prev;
         }
-#endif
     }
 
     bondinvAddInvItem(ITEM_FIST);
@@ -469,10 +627,8 @@ void bondviewLoadSetupIntroSection(void)
     {
         starting_weapon[GUNRIGHT] = ITEM_FIST;
     }
-#ifndef TARGET_N64
     { /* Spawn with Weapon (bondview2.c) applies to the first spawn too; every
        * player gets the same set's slot 1, which the FP camera then equips. */
-        extern s32 portMpSpawnWithWeapon(void);
         const s32 item = portMpSpawnWithWeapon();
 
         if (item != ITEM_UNARMED)
@@ -480,7 +636,6 @@ void bondviewLoadSetupIntroSection(void)
             starting_weapon[GUNRIGHT] = item;
         }
     }
-#endif
 
     g_CurrentPlayer->field_78 = FLOAT_INIT;
     g_CurrentPlayer->field_7C = -0.0001f;
@@ -488,7 +643,7 @@ void bondviewLoadSetupIntroSection(void)
 
     if (startpadcount > 0)
     {
-        if ((MP_RULES()) && (startpadcount > 0))
+        if ((portMultiRegime()) && (startpadcount > 0))
         {
             rand_pad_index = bondviewGetRandomSpawnPadIndex();
         }
@@ -507,9 +662,16 @@ void bondviewLoadSetupIntroSection(void)
 
         start_stan = g_Startpad[rand_pad_index]->stan;
 
-#ifndef TARGET_N64
+        if (portCoopActive() && get_cur_playernum() > 0)
+        {
+            portCoopSpreadSpawn(&start_pos, &start_stan, &g_Startpad[rand_pad_index]->look);
+        }
+        else
+        {
+            portMpSpawnShare(&start_pos, &start_stan, rand_pad_index);   /* 8 seats, a pad short */
+        }
+
         { /* MP debug: initial spawn placement (mirror of the respawn log) */
-            extern s32 getTileRoom(StandTile *tile);
             fprintf(stderr,
                     "ge: mp spawn p%d startpad=%d (%s) stanroom=%d pos=(%.0f ? %.0f)\n",
                     get_cur_playernum(), rand_pad_index, g_Startpad[rand_pad_index]->plink,
@@ -517,20 +679,24 @@ void bondviewLoadSetupIntroSection(void)
                     start_pos.f[0], start_pos.f[2]);
             fflush(stderr);
         }
-#endif
 
         stan_height = bondviewYPositionRelated(start_stan, start_pos.f[0], start_pos.f[2]);
         start_pos.f[1] = g_CurrentPlayer->eyeheight + stan_height;
         g_CurrentPlayer->field_70 = stan_height;
         start_look_angle = M_TAU_F - atan2f(g_Startpad[rand_pad_index]->look.f[0], g_Startpad[rand_pad_index]->look.f[2]);
 
-#ifndef TARGET_N64
         { /* GE_SPAWNXYZ="x,y,z[,heading_deg[,pitch_deg]]" test harness: spawn
            * Bond at arbitrary coords (with optional heading and pitch in
            * degrees), resolving the tile like the no-startpad branch does. */
-            extern char *getenv(const char *);
             const char *sp_e = getenv("GE_SPAWNXYZ");
-            if (sp_e != NULL && sp_e[0] != '\0')
+            const char *ss_e = getenv("GE_SPAWNSEAT");   /* only this player number moves (Co-Op tests) */
+            if (get_cur_playernum() == 1 && getenv("GE_SPAWNXYZ2") != NULL)
+            {   /* player 2's own place (a lift: one on it, one under it) */
+                sp_e = getenv("GE_SPAWNXYZ2");
+                ss_e = NULL;
+            }
+            if (sp_e != NULL && sp_e[0] != '\0'
+                && (ss_e == NULL || ss_e[0] == '\0' || atoi(ss_e) == get_cur_playernum()))
             {
                 f32 sx, sy, sz, sh, sv;
                 s32 n = sscanf(sp_e, "%f,%f,%f,%f,%f", &sx, &sy, &sz, &sh, &sv);
@@ -671,7 +837,6 @@ void bondviewLoadSetupIntroSection(void)
                 }
             }
         }
-#endif
     }
     else
     {
@@ -681,11 +846,9 @@ void bondviewLoadSetupIntroSection(void)
         g_CurrentPlayer->field_70 = stan_height;
     }
 
-#ifndef TARGET_N64
     { /* GE_SPAWNLOOK="heading_deg[,pitch_deg]": set only the look angles and
        * keep the vanilla pad spawn, since GE_SPAWNXYZ can land off-mesh and
        * draw the wrong rooms. */
-        extern char *getenv(const char *);
         const char *lk_e = getenv("GE_SPAWNLOOK");
         if (lk_e != NULL && lk_e[0] != '\0')
         {
@@ -703,25 +866,9 @@ void bondviewLoadSetupIntroSection(void)
                     (ln >= 1) ? "set" : "pad", (ln >= 2) ? "set" : "default");
         }
     }
-#endif
     g_CurrentPlayer->vv_theta = (start_look_angle * 360.0f) / M_TAU_F;
     g_CurrentPlayer->stanHeight = stan_height;
     g_CurrentPlayer->field_6C = stan_height / FIELD_6C_FACTOR;
-
-#ifndef TARGET_N64
-    { /* debug (GE_DUMP_BOND): solo spawn placement - a zero stan here
-       * is the source of the NULL-tile crash in bondviewTryMoveToStan */
-        extern void ge_dbg_vec(const char *tag, const f32 *v, s32 n);
-        f32 v[6];
-        v[0] = (f32) (u32) start_stan;
-        v[1] = start_pos.f[0];
-        v[2] = start_pos.f[1];
-        v[3] = start_pos.f[2];
-        v[4] = stan_height;
-        v[5] = (f32) (u32) g_CurrentPlayer;
-        ge_dbg_vec("bondspawn stan/x/y/z/h/plr", v, 6);
-    }
-#endif
 
     change_player_pos_to_target(&g_CurrentPlayer->field_488, &start_pos, start_stan);
     g_CurrentPlayer->field_488.theta_transform.f[0] = -sinf(start_look_angle);
@@ -760,7 +907,9 @@ void bondviewLoadSetupIntroSection(void)
     g_CurrentPlayer->field_3B8.f[1] = (g_CurrentPlayer->field_488.pos.f[1] / FIELD_3B8_FACTOR);
     g_CurrentPlayer->field_3B8.f[2] = (g_CurrentPlayer->field_488.pos.f[2] / FIELD_3B8_FACTOR);
 
-    if (SP_RULES())
+    /* Co-Op: the mission intro plays, full screen, on player 1 (the last pass,
+     * lv.c); it swirls into player 1's view and the split opens */
+    if (portRegimeCount() == 1 || (portCoopActive() && get_cur_playernum() == 0))
     {
         bondviewSetCameraMode(CAMERAMODE_INTRO);
     }

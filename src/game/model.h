@@ -1,4 +1,4 @@
-﻿#ifndef _MODEL_H_
+#ifndef _MODEL_H_
 #define _MODEL_H_
 
 #include <ultra64.h>
@@ -18,7 +18,11 @@ void modelAttachHead(Model *, ModelNode*,  ModelFileHeader *);
 void clear_aircraft_model_obj(Model *objinstance);
 void modelSetDistanceDisabled(s32 param_1);
 void modelSetDistanceScale(f32 param_1);
-void set_vtxallocator(struct Vertex *(*param_1)(s32));
+#ifndef TARGET_N64
+void set_vtxallocator(struct Vertex *(*param_1)(s32 numvertices));
+#else
+void set_vtxallocator(s32 param_1);
+#endif
 void modelCalculateScaledRootToOriginDir(Model* model, coord3d* coord);
 void modelGetScaledRootToOriginDir(Model* model, coord3d* coord);
 s32 modelFindNodeMtxIndex(ModelNode *node, s32 arg1);
@@ -26,6 +30,10 @@ Mtxf *modelFindNodeMtx(struct Model *model, struct ModelNode *node, s32 arg2);
 Mtxf *getsubmatrix(Model *objinst);
 f32 sub_GAME_7F06C768(Model *objinst);
 union ModelRwData* modelGetNodeRwData(Model *Objinst, ModelNode *root);
+
+/* A model's rwdata is numRecords 4-byte words (modelCalculateRwDataIndexes
+ * counts sizeof / 4), so a slot index is in words, not in pointer widths. */
+#define MODEL_RWDATA_SLOT(datas, index) ((union ModelRwData *) ((u32 *) (datas) + (index)))
 void getpartoffset(Model *objinst, ModelNode *part, coord3d *offset);
 void setpartoffset(Model *model, ModelNode *node, coord3d *pos);
 void getsuboffset(Model *objinst, coord3d *offset);
@@ -76,15 +84,17 @@ void modelSetAnimFlipFunction(Model *model, void *callback);
 void modelSetAnimSpeed(Model *model, f32 anim_speed, f32 startframe);
 void sub_GAME_7F06FE90(Model *model, f32 arg1, f32 arg2);
 void modelSetAnimPlaySpeed(Model *model, f32 animation_rate, f32 startframe);
-void sub_GAME_7F06FF5C(Model *model, void *callback);
+#ifndef TARGET_N64
+void sub_GAME_7F06FF5C(Model *model, void *arg1);
+#else
+void sub_GAME_7F06FF5C(Model *model, s32 arg1);
+#endif
 void modelSetAnimFrame(Model* model, f32 frame);
 void modelSetAnimFrame2(Model* model, f32 frame1, f32 frame2);
 void modelSetAnimMergingEnabled(s32 arg0);
 u32 modelIsAnimMergingEnabled(void);
 void modelTickAnim(struct Model *model, s32 numticks, s32 update_chrstuff);
-#ifndef TARGET_N64
 void modelTickAnimF(struct Model *model, f32 ticks, s32 update_chrstuff); /* fractional ticks, see frametiming.c */
-#endif
 void modelApplyRenderModeType1(ModelRenderData *renderdata);
 void modelApplyRenderModeType3(ModelRenderData *renderdata, bool isPrimary);
 void modelApplyRenderModeType4(ModelRenderData *renderdata, bool isPrimary);
@@ -106,12 +116,26 @@ void sub_GAME_7F074524(Gfx *param_1,struct Model *param_2, struct ModelNode *par
 void sub_GAME_7F074534(ModelRenderData* data, Model* model, ModelNode* node);
 void subdraw(ModelRenderData *arg0, struct Model *);
 s32 loadAnimationFrame(ModelAnimation* anim, s32 frame, ModelSkeleton* unused);
+/* CO-OP WATCH ARM, upper body only (bondview2.c portCoopLegBase -> model.c):
+ * the pelvis and legs blend from the pose the body was in when the arm went
+ * up (`from`) to Rare's idle for its weapon and crouch (`to`) by `t`; the
+ * torso is turned so it keeps the watch pose's angle over that pelvis. */
+struct PortCoopLegPose
+{
+    ModelAnimation *from;
+    s32 fromframe;
+    s32 fromflip;
+    ModelAnimation *to;
+    s32 toframe;
+    s32 toflip;
+    f32 t;
+    ModelAnimation *watch;
+};
+s32 portCoopLegBase(Model *model, struct PortCoopLegPose *pose);
 void modelResetAnimationsScratchBuffer(void);
 void modelPromoteNodeOffsetsToPointers(ModelNode *node, u32 vma, u32 fileramaddr);
 void sub_GAME_7F075A90(ModelFileHeader *header, s32 vma, u32 addr);
-#ifndef TARGET_N64
 void portModelCollisionAudit(ModelNode *node, const char *name);
-#endif
 s32 modelCalculateRwDataIndexes(ModelNode *basenode);
 void modelCalculateRwDataLen(struct ModelFileHeader *objheader);
 void modelInitRwData(Model *model, ModelNode *startnode);
@@ -126,6 +150,8 @@ bool modelTestRayIntersectsTransformedBBox(ModelRoData_BoundingBoxRecord *bbox, 
 void return_null(void);
 #endif
 
-#endif
+/* PORT: prototypes for model.c functions that other files called undeclared (implicit int: a pointer/float/narrow return was garbled on 64-bit) */
+bool modelTestRayIntersectsNodeBBox(Model *model, ModelNode *node, coord3d *pos, coord3d *dir);
 
+#endif
 

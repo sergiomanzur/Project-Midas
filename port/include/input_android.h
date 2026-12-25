@@ -1,8 +1,8 @@
 /**
- * Android touch overlay -> SDL virtual game controller bridge.
+ * Android touch overlay -> SDL3 virtual gamepad bridge.
  *
  * The Java view only publishes axes and buttons as atomics.  Every SDL call
- * (attach/detach the virtual controller, set its state) happens from the game
+ * (attach/detach the virtual joystick, set its state) happens from the game
  * thread through portAndroidInputPump(), so input_pc.c's controller poll keeps
  * one owner for SDL's joystick list.
  */
@@ -11,13 +11,13 @@
 
 #if defined(__ANDROID__)
 
-#include <SDL.h>
+#include <SDL3/SDL.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/* Called once from portInputInit, after the SDL controller subsystem is up. */
+/* Called once from portInputInit, after the SDL gamepad subsystem is up. */
 void portAndroidInputInit(void);
 /* Called from portInputPollTick on the game thread, before any pad merge. */
 void portAndroidInputPump(void);
@@ -26,11 +26,11 @@ void portAndroidInputShutdown(void);
 /* Clear every published axis/button (activity pause, focus loss, lifecycle). */
 void portAndroidInputReset(void);
 
-/* Device index of the virtual touch controller, or -1 when it is detached. */
-int portAndroidInputVirtualDeviceIndex(void);
-/* The controller opened by this file.  input_pc.c uses it to seed the touch
+/* SDL3 joystick instance ID of the virtual touch gamepad, or 0 when detached. */
+SDL_JoystickID portAndroidInputVirtualID(void);
+/* The gamepad opened by this file.  input_pc.c uses it to seed the touch
  * layout; state is read through the atomics below.  NULL when detached. */
-SDL_GameController *portAndroidInputVirtualController(void);
+SDL_Gamepad *portAndroidInputVirtualController(void);
 SDL_Joystick *portAndroidInputVirtualJoystick(void);
 
 /* Snapshot of the latest UI-thread state.  input_pc.c's supplemental merge

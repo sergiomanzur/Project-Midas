@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Notes:
  * Hacky structures allows coords/rgb etc to be accessed using
  * coord->x, coord->y and coord->z, but also as
@@ -28,22 +28,14 @@
 #include <bondconstants.h>
 #include "snd.h"
 
-#ifndef TARGET_N64
 /* PC: the 3D field of view from midas.ini ([display] fov=40..120, default 60), used
  * everywhere the game assumed a fixed 60 degrees so zoom and aim speed follow it. */
 extern f32 portFovDefault(void);
 #define GE_DEFAULT_FOV portFovDefault()
-#else
-#define GE_DEFAULT_FOV 60.0f
-#endif
 #ifndef AIPARSE
-    #ifdef TARGET_N64
-    #include "game/chrobjdata.h"
-    #else
     /* PC port: chrobjdata.h's extern arrays need Item/ChrModelFileRecord to be
      * complete for gcc, so that include is moved below their definitions. */
     #define BONDTYPES_DEFER_CHROBJDATA 1
-    #endif
 #endif
 
         /**
@@ -441,13 +433,9 @@ typedef union
         */
         u32 id : 24;
 
-#ifdef TARGET_N64
-        u8  room; // compared to 0xFF, not -1 in a function. Seen LBUs.
-#else
         /* Must stay a :8 bit-field: GCC won't pack a plain u8 next to id:24, which
          * grows this header past 8 bytes and breaks every stride/offset that assumes 8. */
         u32 room : 8;
-#endif
 
         union
         {
@@ -599,11 +587,8 @@ typedef union
         u16 unk04; // number of frames in the animation
         u8 unk06;
         u8 unk07; // bit 0 is a loop flag: 0 means freeze anim at end, 1 means loop anim
-        /* PORT: 32-bit host addresses, not pointers. The animation segment is
-         * 32-bit on the wire and expand_ani_table_entries writes
-         * base+offset into these fields; a pointer field would be 8 bytes on
-         * 64-bit and shift unk0C/unk0E/unk10 into the pointer. The segment
-         * lives in the low arena, so the 32-bit value is a valid address. */
+        /* PC: this struct overlays the N64 animation_data image (animdata.c),
+         * so the two pointer slots stay 4 bytes; pinned pointers zero-extend */
         u32 bitDescriptors; // 0x08
         u16 unk0C;
         u16 unk0E;
@@ -712,12 +697,9 @@ typedef union
                 s16 t; /* 0xa */
             };
 
-#ifdef PORT_LP64
-            /* PORT: a Vertex must stay the 16-byte N64 Vtx. With real pointers here it grew to 24
-             * bytes on a 64-bit host, so every vertex array indexed as Vertex[] (vtxstore, the
-             * per-instance vertex copies, the film strip) no longer lined up with the 16-byte
-             * display-list vertices. Collision-only: the wire word, resolved through the
-             * CollisionRelatedNodes side table of ModelRoData_DisplayList_CollisionRecord. */
+#if IS_64_BIT
+            /* PC 64-bit: a Vertex overlays the file's 16-byte vertices (and
+             * gbi Vtx), so these stay 4-byte slots; pinned pointers zero-extend */
             u32 LinkedTo;
             u32 CollisionRelatedNode; /* 0x8 */
 #else
@@ -753,9 +735,6 @@ typedef union
             };
         };
     } Vertex;
-#ifdef PORT_LP64
-    typedef char port_vertex_is_16_bytes[(sizeof(Vertex) == 16) ? 1 : -1];
-#endif
 
     #pragma region OpenFlight Records
     /*
@@ -1317,10 +1296,6 @@ typedef union
             s16      ModelType;            /*0x18*/
             u16      RwDataIndex;          /*0x1A*/
             void    *BaseAddr;             /*0x1C*/
-#ifdef PORT_LP64
-            /* host-only: CollisionVertices[i].CollisionRelatedNode as a real node pointer */
-            struct ModelNode **CollisionRelatedNodes;
-#endif
 
         } ModelRoData_DisplayList_CollisionRecord;
 
@@ -1606,10 +1581,17 @@ typedef union
             // 0x90
             f32               animloopframe; /*0x90*/
             f32               animloopmerge; /*0x94*/
-            uintptr_t         animflipfunc; /*0x98 PORT: function pointer; s32 truncated it on 64-bit*/
+#ifndef TARGET_N64
+            void             *animflipfunc; /*0x98*/
             s32               unk9c;
             // 0xa0
-            uintptr_t         unka0; /* PORT: function pointer, was s32 and truncated on 64-bit */
+            void             *unka0; // This is likely a function pointer, see sub_GAME_7F06D490()
+#else
+            s32               animflipfunc; /*0x98*/
+            s32               unk9c;
+            // 0xa0
+            s32               unka0; // This is likely a function pointer, see sub_GAME_7F06D490()
+#endif
             f32               playspeed; // used by ACT_STAND in chrlv
             f32               animrate;
             f32               unkac;
@@ -1702,6 +1684,10 @@ typedef union
         struct ModelHitEntry *next;           /* 0x0c */
         struct ModelHitEntry *prev;           /* 0x10 */
     } ModelHitEntry;
+
+/* PORT: 4-player Co-Op with modded models ran the 600 dry (chrs vanished,
+ * NULL hit lists crashed chrTestHit) */
+#define MODELHITENTRIES_LEN 4800
 
 #pragma endregion Hit Structures
 
@@ -2408,14 +2394,10 @@ typedef union
         s8              speedrating;                 /* 0x0003 */    //0-100
         u8              firecount[2];                /* 0x0004 */
         s8              headnum;                     /* 0x0006 */
-#ifdef TARGET_N64
-        ACT_TYPE        actiontype : 8;              /* 0x0007 */ //force 8bit
-#else
         /* PORT: must be a plain byte, not an enum :8 bit-field, which GCC puts
          * at 0x8 and shifts every later ChrRecord field by 4, breaking aliases
          * such as attack_item overlaying WeaponObjRecord.weaponnum. */
         u8              actiontype;                  /* 0x0007 */
-#endif
         s8              sleep;                       /* 0x0008 */
         s8              invalidmove;                 /* 0x0009 */
         s8              numclosearghs;               /* 0x000A */
@@ -3428,18 +3410,10 @@ typedef union
     }
 
     // PROPDEF_WATCH_MENU_OBJECTIVE_TEXT (35)
-    /* PORT: the record is 4 words on the wire (id, menu, reserved+text, next).
-     * objective.c casts it to struct setup_objective_text and writes the chain
-     * pointer at offset 0xC, so the host record must carry a real 8-byte pointer
-     * there. The old 2-word declaration made the LP64 setup expansion allocate
-     * only 16 bytes per record; every write then spilled into the next record
-     * (Cuba's 743-word propdefs were destroyed before the walk reached them). */
     typedef struct WatchMenuObjectiveTextRecord
     {
-        inherits PropDefHeaderRecord; /* 0x0 */
-        s32      unk4;                /* 0x4 */
-        s32      unk8;                /* 0x8 */
-        struct WatchMenuObjectiveTextRecord *nextentry; /* 0xC */
+        inherits PropDefHeaderRecord;
+        u16      unk4;
     } WatchMenuObjectiveTextRecord;
 #define New_CollectObjectRecord(TagID)         \
     {                                          \
@@ -3905,21 +3879,6 @@ typedef struct SetupIntroCamera
     fs15_16 unk10;                               // yaw in radians
     fs15_16 unk14;                               // pitch in radians
     s32     unk18;                               // pad
-#if defined(__LP64__) || defined(_WIN64)
-    /* PORT: the record is read straight from the setup file (0x28 bytes), so it can't hold
-     * 64-bit pointers; the resolved text/prev pointers live in a side table (bondview_r.c). */
-    union
-    {
-        u16 lang_index[2];
-        u32 lang_slot;
-    } lang1c;
-    union
-    {
-        s32 lang_index;
-        u32 lang_slot;
-    } lang20;
-    u32 prev_slot;
-#else
     union
     {
         u16   lang_index[2];
@@ -3931,7 +3890,6 @@ typedef struct SetupIntroCamera
         char *lang_ptr;
     } lang20;
     struct SetupIntroCamera *prev;
-#endif
 } SetupIntroCamera;
 
 /**
@@ -4212,13 +4170,11 @@ struct MoveData {
     // sp1BC
     s32 canSwivelGun;
 
-#ifndef TARGET_N64
     /* PC mouse look (PD's movedata.freelookdx/dy): scaled deltas sampled
      * once per tick in bondviewProcessInput, player 1 only. Appended so
      * the N64 layout above stays untouched. */
     f32 freeLookDx;
     f32 freeLookDy;
-#endif
 };
 
 
@@ -4302,10 +4258,7 @@ struct fontchar {
     s32 height;
     s32 width;
     s32 kerningindex;
-    /* PORT: 32-bit address into the low memp font copy, not a pointer. The
-     * font segment is a 24-byte record on the wire; a pointer field would make
-     * the struct 32 bytes on 64-bit and shift every char. */
-    u32 pixeldata;
+    u32 pixeldata; /* PC: overlays the font segment, so a 4-byte slot (pinned pointer) */
 };
 
 struct font {
@@ -4313,9 +4266,4 @@ struct font {
 	struct fontchar chars[94]; // can be 135 in PAL
 };
 
-#ifdef PORT_LP64
-#include "port_lp64_protos.h"
 #endif
-
-#endif
-

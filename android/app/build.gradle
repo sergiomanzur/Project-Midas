@@ -63,12 +63,12 @@ android {
         applicationId "org.midas.android"
         minSdk 26
         targetSdk 34
-        // 8: 64-bit stability release; fixes live sound-state deactivation so
-        // looping door/tank/alarm SFX stop (Runway gray door).
-        versionCode 8
-        versionName "1.1.5-android"
+        // 9: upstream Project Midas 1.1.0 parity (SDL3 3.4.18, Co-Op, KOTH/CTF/
+        // Swop'n'Pop/Mirrored MP, 16 KB page aligned 64-bit, Simulants, 3rd-person).
+        versionCode 9
+        versionName "1.2.0-android"
 
-        // SDL2 and the game are both built for the selected ABI(s) by the root
+        // SDL3 and the game are both built for the selected ABI(s) by the root
         // CMake project. The default is universal: both ABIs in one APK.
         ndk {
             abiFilters(*requestedAbis)
@@ -92,9 +92,9 @@ android {
 
     sourceSets {
         main {
-            // SDL2 is an external checkout (third_party/SDL2 by default), not
+            // SDL3 is an external checkout (third_party/SDL3 by default), not
             // vendored here. Its Java half must be part of this app.
-            java.srcDirs += file("../../third_party/SDL2/android-project/app/src/main/java")
+            java.srcDirs += file("../../third_party/SDL3/android-project/app/src/main/java")
             assets.srcDirs += [stagedGameData, stagedSupportManifest]
         }
     }
@@ -131,7 +131,7 @@ android {
 
     lint {
         abortOnError true
-        // SDL2's Java sources are an external checkout. SDL guards these
+        // SDL3's Java sources are an external checkout. SDL guards these
         // Bluetooth/audio/vibrate calls at runtime; the app itself requests no
         // runtime permissions (and never storage access).
         disable "MissingPermission", "UnspecifiedRegisterReceiverFlag"
@@ -153,7 +153,6 @@ tasks.register("stageGameDataAssets", Sync) {
         include "tools/midas_ini_help.txt"
         include "tools/shaders_base.txt"
         include "tools/Data_README.txt"
-        include "tools/Mods_README.txt"
         include "tools/THIRD_PARTY_NOTICES.txt"
         eachFile {
             it.path = it.name == "LICENSE" ? "LICENSE.txt" : it.name
@@ -217,7 +216,7 @@ if (requestedAbis.containsAll(["arm64-v8a", "armeabi-v7a"])) {
                     zip.close()
                 }
                 ["arm64-v8a", "armeabi-v7a"].each { abi ->
-                    ["libmain.so", "libSDL2.so"].each { lib ->
+                    ["libmain.so", "libSDL3.so"].each { lib ->
                         // toString(): a Groovy GString never equals a String,
                         // so List.contains(gstring) would always be false.
                         def path = "lib/${abi}/${lib}".toString()

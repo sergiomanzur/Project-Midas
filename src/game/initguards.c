@@ -9,6 +9,8 @@
 #include "mpbots.h"
 #include "front.h"
 #endif
+#include "port_game.h"
+#include "cartconst.h" /* CART_K: the first spawned chr number this cart's code holds */
 
 void init_guards(void) {
     animation_rate = 1.0f;
@@ -18,7 +20,7 @@ void init_guards(void) {
     D_8002C910 = 0;
     D_8002CC58 = 0;
     show_patrols_flag = FALSE;
-    player1_guardID = 0x1388;
+    player1_guardID = CART_K(CK_CHR_FIRST_SPAWN_ID, 0x1388);
     g_ChrSlots = 0;
     g_NumChrSlots = 0;
 #ifdef GE_MODDED_CHEATS
@@ -37,8 +39,8 @@ void alloc_init_GUARDdata_entries(s32 count)
     g_NumChrSlots = count + 10; //special guards?
 #ifdef GE_MODDED_CHEATS
     /* Simulants need their own persistent ChrRecords: one live and one
-     * overlapping corpse record per configured bot. */
-    if (gamemode == GAMEMODE_MULTI)
+     * overlapping corpse record per configured bot (never in Co-Op). */
+    if (gamemode == GAMEMODE_MULTI && get_scenario() != SCENARIO_COOP)
     {
         g_NumChrSlots += modMpBotsGetCount() * 2;
     }
@@ -56,7 +58,7 @@ void alloc_init_GUARDdata_entries(s32 count)
 void bodiesReset(u32 stagenum)
 {
     s32 i;
-  
+
     for (i=0; c_item_entries[i].header!=0; i++)
     {
         c_item_entries[i].header->RootNode = (ModelNode*)0;

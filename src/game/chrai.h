@@ -1,4 +1,4 @@
-﻿#ifndef _CHRAI_H_
+#ifndef _CHRAI_H_
 #define _CHRAI_H_
 #include <ultra64.h>
 
@@ -74,25 +74,14 @@ Jump to Routine:
 00000009	pppppppp
 [p]ointer to another animation routine where processing resumes
 */
-#if UINTPTR_MAX > 0xFFFFFFFFu
-/* 64-bit host: the routine tables stay u32[] (the on-disc format). propobj.c
- * overrides these macros with a table index, so the script can still jump to
- * another routine without storing a truncated 64-bit pointer. */
-#define MONJUMPTO(p) 0x9, 0
-#else
 #define MONJUMPTO(p) 0x9, p
-#endif
 /*
 Jump on Chance:
 0000000A	pppppppp	0000xxxx
 [p]ointer to another animation routine where processing resumes
 [x] value to test against a random value.  Jump if rand < xxxx
 */
-#if UINTPTR_MAX > 0xFFFFFFFFu
-#define MONJUMPCHANCE(p,x) 0xA, 0, x
-#else
 #define MONJUMPCHANCE(p,x) 0xA, p, x
-#endif
 /*
 Loop:
 0000000B
@@ -172,12 +161,19 @@ Rotate Image:
 #define HUNDRED_PERCENT_CHANCE 0xFFFF
 
 #define SFX_RELATED_LEN 8
-#define MAX_PROPS 600
+/* PC: an expanded mod places more objects than retail's 600 (Goldfinger's
+ * Dam: the 628th object found no prop and its model was never made) - its
+ * own code grows the pool in the expansion pak; here memory is free */
+#define MAX_PROPS 2048
 #define PTR_LIST_OBJECT_LOOKUP_INDICES_LEN 512
 #define BSS_8007161C_LEN 256
 #define BSS_8007161C_DATA_LEN 16
 #define MAX_WEAPON_SLOTS 30
 #define MAX_HAT_SLOTS 10
+#define VANILLA_WEAPON_SLOTS 30
+#define VANILLA_HAT_SLOTS 10
+extern s32 g_PortWeaponSlots;   /* propobj.c: live pool sizes (see above) */
+extern s32 g_PortHatSlots;
 #define MAX_AMMO_CRATES 20
 #define PROJECTILES_ARR_MAX 20
 #define PROXIMITYARRMAX 30 /*canonical name for max mines*/
@@ -296,7 +292,6 @@ PropRecord        *chrpropGetActiveTail(void);
 void               propsDefragRoomProps(void);
 void               chraiGetPropRoomIds(PropRecord *self, s32 *roomids);
 void               chrpropFree(PropRecord *prop);
-int                chrpropIsPoolProp(PropRecord *prop);
 void               chrpropDisable(PropRecord *prop);
 f32                chrpropBBOXGetXmin(ModelRoData_BoundingBoxRecord *modelBoundingBox);
 f32                chrpropBBOXGetYmin(ModelRoData_BoundingBoxRecord *modelBoundingBox);
@@ -316,4 +311,3 @@ void               projectRectCornersTo2D(struct coord3d *arg0, struct coord2d *
 void               sub_GAME_7F03E6A0(PropRecord *prop);
 struct PropRecord *propFindForInteract(void);
 #endif
-
